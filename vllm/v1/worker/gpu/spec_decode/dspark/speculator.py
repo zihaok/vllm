@@ -266,9 +266,30 @@ class DSparkSpeculator(DFlashSpeculator):
         # Per-(req, position) head hidden, ordered (req, step).
         sample_hidden = head_hidden[self.sample_indices[:num_sample]]
         # Draft-vocab logits; sampled ids are remapped to target vocab below.
-        base_logits = self.model.compute_draft_logits(sample_hidden)
-        vocab_size = base_logits.shape[-1]
-        base_logits = base_logits.view(num_reqs, n_spec, vocab_size)
+        if getattr(self.model, "sample_markov_chain", None) is None:
+            # Computed step-major so each step's [num_reqs, vocab] slice is
+            # contiguous for the per-step Markov-bias add (or the sampling
+            # kernel's bias read) in _sample_markov_chain. With (req, step)
+            # rows, base_logits[:, i] was a strided view and the add ran
+            # PyTorch's generic elementwise kernel (~190 us per step at C2048 on
+            # Rubin). The LM head computes every row independently, so the
+            # logits are unchanged; the (req, step) view below only permutes
+            # strides. Models with their own fused chain keep the (req, step)
+            # layout they were written for.
+            step_major_hidden = (
+                sample_hidden.view(num_reqs, n_spec, -1)
+                .transpose(0, 1)
+                .reshape(num_sample, -1)
+            )
+            base_logits = self.model.compute_draft_logits(step_major_hidden)
+            vocab_size = base_logits.shape[-1]
+            base_logits = base_logits.view(n_spec, num_reqs, vocab_size).transpose(
+                0, 1
+            )
+        else:
+            base_logits = self.model.compute_draft_logits(sample_hidden)
+            vocab_size = base_logits.shape[-1]
+            base_logits = base_logits.view(num_reqs, n_spec, vocab_size)
 
         # Anchor (bonus) token per request = the input id at query offset 0,
         # read via the precomputed persistent index (fixed buffer for capture).
