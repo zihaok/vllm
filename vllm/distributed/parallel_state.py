@@ -2662,6 +2662,12 @@ def cleanup_dist_env_and_memory(shutdown_ray: bool = False):
             from vllm.v1.sample.ops.topk_topp_triton import reset_buffer_cache
 
             reset_buffer_cache()
+            if envs.VLLM_USE_LEGACY_TOPK_TOPP_TRITON:
+                from vllm.v1.sample.ops.topk_topp_triton_legacy import (
+                    reset_buffer_cache as reset_legacy_buffer_cache,
+                )
+
+                reset_legacy_buffer_cache()
         torch.accelerator.empty_cache()
         torch.accelerator.empty_host_cache()
 
