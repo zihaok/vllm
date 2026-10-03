@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     VLLM_LOG_STATS_INTERVAL: float = 10.0
     VLLM_TRACE_FUNCTION: int = 0
     VLLM_USE_FLASHINFER_SAMPLER: bool = True
+    VLLM_USE_LEGACY_TOPK_TOPP_TRITON: bool = False
     VLLM_PP_LAYER_PARTITION: str | None = None
     VLLM_CPU_KVCACHE_SPACE: int | None = None
     VLLM_CPU_OMP_THREADS_BIND: str = "auto"
@@ -903,6 +904,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Whether to use the FlashInfer top-k / top-p sampler on CUDA. Enabled
     # by default when the hardware supports it — set to 0 to opt out
     # explicitly, which forces the PyTorch-native (Triton for bs>=8) path.
+    # If set, native top-k/top-p masking runs the pre-#66792 pivot-search
+    # Triton kernels (topk_topp_triton_legacy.py: split pipeline for <= 64
+    # rows, dynamic-row kernel above on CUDA) instead of the exact filter.
+    "VLLM_USE_LEGACY_TOPK_TOPP_TRITON": lambda: bool(
+        int(os.getenv("VLLM_USE_LEGACY_TOPK_TOPP_TRITON", "0"))
+    ),
     "VLLM_USE_FLASHINFER_SAMPLER": lambda: (
         bool(int(os.environ["VLLM_USE_FLASHINFER_SAMPLER"]))
         if "VLLM_USE_FLASHINFER_SAMPLER" in os.environ
