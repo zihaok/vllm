@@ -168,6 +168,10 @@ class DecodeBenchConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> "DecodeBenchConnectorScheduler":
         return DecodeBenchConnectorScheduler(vllm_config, kv_cache_config)
 
+    @property
+    def supports_null_head_block_ids(self) -> bool:
+        return True
+
     # ==============================
     # Worker-side methods
     # ==============================
