@@ -420,6 +420,10 @@ class Scheduler(SchedulerInterface):
         )
         # In-flight empty step that no request needs; blocks should_schedule().
         self._idle_step: SchedulerOutput | None = None
+        # Model Runner V2 (the only GPU runner) writes null heads sent as counts.
+        self.ship_null_heads_as_counts = (
+            self.connector is None or self.connector.supports_null_head_block_ids
+        )
         self._pending_encoder_input_ids: dict[str, set[int]] = {}
         # Scheduler iteration counter. Drives the PP+async decode-throttle
         # cadence (`next_decode_eligible_step`).
@@ -1713,15 +1717,22 @@ class Scheduler(SchedulerInterface):
         )
 
         # Construct the scheduler output.
-        new_reqs_data = [
-            NewRequestData.from_request(
-                req,
-                req_to_new_blocks[req.request_id].get_block_ids(),
-                req.prefill_token_ids,
-                uses_mrope=self.model_uses_mrope,
+        new_reqs_data = []
+        for req in scheduled_new_reqs:
+            new_blocks = req_to_new_blocks[req.request_id]
+            if self.ship_null_heads_as_counts:
+                block_ids, null_heads = new_blocks.get_block_ids_after_null_head()
+            else:
+                block_ids, null_heads = new_blocks.get_block_ids(), None
+            new_reqs_data.append(
+                NewRequestData.from_request(
+                    req,
+                    block_ids,
+                    req.prefill_token_ids,
+                    uses_mrope=self.model_uses_mrope,
+                    block_id_null_heads=null_heads,
+                )
             )
-            for req in scheduled_new_reqs
-        ]
 
         with record_function_or_nullcontext("schedule: make_cached_request_data"):
             cached_reqs_data = self._make_cached_request_data(
