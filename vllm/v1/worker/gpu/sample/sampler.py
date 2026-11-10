@@ -38,6 +38,21 @@ from vllm.v1.worker.gpu.sample.thinking_budget import ThinkingBudgetState
 from vllm.v1.worker.gpu.sample.trace_replay import TraceReplayState
 from vllm.v1.worker.gpu.states import RequestState
 
+# bf16-to-fp32 copy folded into the top-p kernel (opt-in legacy top-k/top-p
+# kernels only, VLLM_USE_LEGACY_TOPK_TOPP_TRITON=1).
+apply_top_p_from_bf16 = None
+_MOSCA_FOLD_MIN_EXCL = 0
+if envs.VLLM_USE_LEGACY_TOPK_TOPP_TRITON:
+    try:
+        from vllm.v1.sample.ops.topk_topp_triton_legacy import (
+            _SPLIT_MAX_BATCH as _MOSCA_FOLD_MIN_EXCL,
+        )
+        from vllm.v1.sample.ops.topk_topp_triton_legacy import (
+            apply_top_p_from_bf16,
+        )
+    except ImportError:  # pragma: no cover
+        apply_top_p_from_bf16 = None
+
 
 class Sampler:
     def __init__(
@@ -86,6 +101,11 @@ class Sampler:
         # Whether processing may leave -inf in a request's logits (filters,
         # forcing, logits processors) rather than only scale them.
         self.may_mask_logits = np.zeros(max_num_reqs, dtype=bool)
+        # Requests that need anything besides top-p on the fp32 logits:
+        # temperature other than 0/1, min_p, top_k, thinking budget or any
+        # logits processor. Only batches with none of them take the folded
+        # bf16 top-p path.
+        self.needs_other_processing = np.zeros(max_num_reqs, dtype=bool)
         self.num_speculative_tokens = num_speculative_tokens
         self.return_sampling_mask = return_sampling_mask
         self.use_flashinfer = (
@@ -99,11 +119,22 @@ class Sampler:
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
         needs_processing = self.sampling_states.add_request(req_idx, sampling_params)
         may_mask = self.sampling_states.masks_logits(req_idx)
-        may_mask |= self.thinking_budget_state.add_request(req_idx, sampling_params)
+        other = bool(
+            self.thinking_budget_state.add_request(req_idx, sampling_params)
+        )
         for processor in self.logits_processors:
-            may_mask |= processor.add_request(req_idx, sampling_params)
+            other |= bool(processor.add_request(req_idx, sampling_params))
+        may_mask |= other
         self.needs_logits_processing[req_idx] = needs_processing or may_mask
         self.may_mask_logits[req_idx] = may_mask
+        temperature = sampling_params.temperature
+        self.needs_other_processing[req_idx] = (
+            other
+            or (temperature != 0.0 and temperature != 1.0)
+            or sampling_params.min_p != 0.0
+            or int(self.sampling_states.top_k.np[req_idx])
+            != self.sampling_states.vocab_size
+        )
 
         self.logprob_token_ids_state.add_request(req_idx, sampling_params)
         if self.trace_replay_state is not None:
@@ -234,6 +265,23 @@ class Sampler:
     ) -> torch.Tensor:
         if not np.any(self.needs_logits_processing[idx_mapping_np]):
             return logits
+
+        if (
+            apply_top_p_from_bf16 is not None
+            and not skip_top_k_top_p
+            and logits.dtype == torch.bfloat16
+            and logits.shape[0] > _MOSCA_FOLD_MIN_EXCL
+            and not np.any(self.needs_other_processing[idx_mapping_np])
+        ):
+            # Only top-p acts on these rows: the copy and the mask run as one
+            # kernel that reads the bf16 logits once per pass.
+            top_k, top_p = self.sampling_states.get_top_k_top_p(
+                expanded_idx_mapping, idx_mapping_np
+            )
+            if top_k is None and top_p is not None:
+                out = apply_top_p_from_bf16(logits, top_p)
+                if out is not None:
+                    return out
 
         # Copy logits to a new FP32 tensor.
         logits = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
