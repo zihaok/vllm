@@ -309,6 +309,11 @@ class SparseIndexerTopk(torch.nn.Module):
             and self.resolve_backend(logits, topk_tokens, num_rows) == "persistent"
         )
 
+    def prefill_deep_select_enabled(self) -> bool:
+        """Whether prefill chunks may rank BF16 logits with DeepSelect (the
+        backend/platform part of prefill_takes_bf16_logits)."""
+        return self._prefill_deep_select
+
     def prefill_takes_bf16_logits(
         self, logits: torch.Tensor, topk_tokens: int, dcp_world_size: int
     ) -> bool:
