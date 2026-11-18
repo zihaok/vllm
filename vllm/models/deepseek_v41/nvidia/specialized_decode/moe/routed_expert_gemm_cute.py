@@ -605,6 +605,7 @@ class RoutedExpertGemm:
                     mRoute,
                     ready,
                     count,
+                    b_side,
                 )
         elif warp_idx == 2:
             self.mma_warp(
@@ -846,10 +847,12 @@ class RoutedExpertGemm:
         mRoute: cute.Tensor,
         ready: Int32,
         count: Int32,
+        b_side: tuple,
     ):
         """The B load warp: TMA of each item's B tile and its scales, each
         item's once its token tile's ready count reaches `ready_target`
-        (when set)."""
+        (when set). `b_side`: `_launch`'s, for a subclass that writes B's
+        scales itself."""
         bid, _, _ = cute.arch.block_idx()
         grid, _, _ = cute.arch.grid_dim()
         b_cta_layout = cute.make_layout(
