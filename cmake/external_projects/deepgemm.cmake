@@ -27,8 +27,11 @@ if(DEEPGEMM_SRC_DIR)
   set(deepgemm_SOURCE_DIR "${DEEPGEMM_SRC_DIR}")
   message(STATUS "DeepGEMM using local DEEPGEMM_SRC_DIR: ${deepgemm_SOURCE_DIR}")
 else()
-  set(_DEEPGEMM_UPSTREAM_REPO "https://github.com/vllm-project/DeepGEMM.git")
-  # Pinned to the fork's dev branch: upstream's 26/09/30 release (2.8.1)
+  set(_DEEPGEMM_UPSTREAM_REPO "https://github.com/zihaok/DeepGEMM.git")
+  # Pinned to the 44cba7d-exp-inferact branch of this fork: the
+  # vllm-project/DeepGEMM pin below (44cba7d) plus two DSV4.1 Rubin commits
+  # (Inferact's SM100 MQA-logits JIT headers and Mega mHC kernel).
+  # The vllm-project pin is the fork's dev branch: upstream's 26/09/30 release (2.8.1)
   # plus the SM120 port, the SM90 paged-MQA kv_block=32/next_n=4 port,
   # configurable SwiGLU alpha/beta, SiTU for FP8/FP4 Mega MoE, and NVFP4
   # Mega MoE, plus swiglustep for BF16/FP8/NVFP4 Mega MoE and F8_128x4
@@ -45,7 +48,7 @@ else()
   # reuse fix (vllm-project/DeepGEMM#64), and the SM90 FP8 Mega MoE kernel
   # with 128x128 block scales (vllm-project/DeepGEMM#57).
   # Targets the PyTorch 2.11 stable ABI (requires PyTorch 2.14+ headers at build time) and CPython 3.10 limited API.
-  set(_DEEPGEMM_UPSTREAM_TAG "44cba7d28066182852005c59052f035ebc18e211")
+  set(_DEEPGEMM_UPSTREAM_TAG "8e69b2fb91aaa222c6ef189579d435fd102301b0")
 
   set(_deepgemm_fc_root "${FETCHCONTENT_BASE_DIR}")
   if(NOT _deepgemm_fc_root)
