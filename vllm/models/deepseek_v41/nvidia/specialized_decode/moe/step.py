@@ -42,7 +42,12 @@ from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
     SharedExpertsOrder,
 )
 
-from .routed_expert_gemm import RoutedExpertGemm, front_applies, padding_mask
+from .routed_expert_gemm import (
+    LB24_MAX_ROWS,
+    RoutedExpertGemm,
+    front_applies,
+    padding_mask,
+)
 
 if TYPE_CHECKING:
     from ...model import DeepseekV4MoE
@@ -94,6 +99,7 @@ class MoEStep:
         gemm: RoutedExpertGemm | None,
         max_rows: int,
         finalize: bool = False,
+        gemm24=None,
     ) -> None:
         self.ffn = ffn
         self.runner = ffn.experts
@@ -112,6 +118,9 @@ class MoEStep:
         # The low-batch GEMMs leave the top-k reduction open too, for the next
         # boundary or the finalize kernel.
         self.gemm = gemm if self.deferrable or finalize else None
+        # The 9-24-row NVFP4 low-batch MoE (routed_expert_gemm_lb24.py; None for
+        # layers it does not cover).
+        self.gemm24 = gemm24 if self.deferrable else None
 
     def run(
         self, x: torch.Tensor, input_ids: torch.Tensor | None, step: "DecodeStep"
@@ -124,6 +133,15 @@ class MoEStep:
         gemm = self.gemm
         if gemm is not None and gemm.accepts(x, self.runner):
             routed, shared_output = self._forward_low_batch(gemm, x, input_ids)
+            return MoEOutput(routed=routed, shared_output=shared_output)
+        gemm24 = self.gemm24
+        if (
+            gemm24 is not None
+            and not step.low_batch
+            and x.shape[0] <= LB24_MAX_ROWS
+            and gemm24.accepts(x, self.runner)
+        ):
+            routed, shared_output = self._forward_low_batch(gemm24, x, input_ids)
             return MoEOutput(routed=routed, shared_output=shared_output)
         # The runner's custom op returns tensors only, so run its body directly.
         with deferred_finalize(self.runner.moe_config, x.shape[0]):
@@ -169,14 +187,12 @@ class MoEStep:
         overlapping = shared.maybe_forward_async(hidden_states)
         router_logits, _ = runner.gate(hidden_states)
         runner._maybe_apply_shared_experts(hidden_states, SharedExpertsOrder.NO_OVERLAP)
-        if front_applies(gemm, runner):
-            # The router's padding mask, as select_experts applies it.
-            routing = gemm.front(
-                hidden_states,
-                router_logits,
-                input_ids,
-                padding_mask(hidden_states.size(0)),
-            )
+        # The router's padding mask, as select_experts applies it.
+        is_padding = padding_mask(hidden_states.size(0))
+        if front_applies(gemm, runner) and (
+            is_padding is None or getattr(gemm, "front_takes_padding", True)
+        ):
+            routing = gemm.front(hidden_states, router_logits, input_ids, is_padding)
         else:
             topk_weights, topk_ids = runner.router.select_experts(
                 hidden_states=hidden_states,
