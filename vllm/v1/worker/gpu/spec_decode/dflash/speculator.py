@@ -39,6 +39,9 @@ logger = init_logger(__name__)
 
 class DFlashSpeculator(DraftModelSpeculator):
     _speculator_name = "DFlash"  # For logging, so we can share methods with subclasses
+    # The runner's prep overlap (vllm/v1/worker/gpu/prep_overlap.py), set when it
+    # attaches; None otherwise.
+    _prep_overlap: Any = None
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         parallel_config = vllm_config.parallel_config
@@ -676,7 +679,13 @@ class DFlashSpeculator(DraftModelSpeculator):
 
         if is_full_cudagraph:
             assert self.query_cudagraph_manager is not None
+            # The fork event (the next step's prep may start) and the drafter
+            # graph's end.
+            if self._prep_overlap is not None:
+                self._prep_overlap.drafter_graph_begin(dummy_run)
             self.query_cudagraph_manager.run_fullgraph(batch_desc)
+            if self._prep_overlap is not None:
+                self._prep_overlap.drafter_graph_end(dummy_run)
         else:
             draft_slot_mappings_by_layer = build_slot_mappings_by_layer(
                 self.block_tables.slot_mappings[:, :num_tokens_padded],
