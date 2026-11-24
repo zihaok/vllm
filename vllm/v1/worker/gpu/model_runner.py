@@ -158,6 +158,8 @@ from vllm.v1.worker.gpu.mm.lora import set_active_mm_loras
 from vllm.v1.worker.gpu.model_states import init_model_state
 from vllm.v1.worker.gpu.pool.pooling_runner import PoolingRunner
 from vllm.v1.worker.gpu.pp_utils import PPHandler
+from vllm.v1.worker.gpu.prep_overlap import PrepOverlap
+from vllm.v1.worker.gpu.prep_overlap import attach as attach_prep_overlap
 from vllm.v1.worker.gpu.sample.batch_shard import (
     BatchSharder,
     all_to_all_vocab_shards,
@@ -384,6 +386,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.eplb = EPLBController(self.parallel_config, self.device)
         # The AuxOutput Connector owns R3 capture, copying, and storage.
         self.aux_output_connector: AuxOutputWorkerConnector | None = None
+        # The next step's input prep beside the drafter graph (prep_overlap.py);
+        # None without a DFlash-family drafter.
+        self.prep_overlap: PrepOverlap | None = None
+        self._defer_combine = False
+        self._combine_args: tuple | None = None
 
         set_offloader(create_offloader(self.vllm_config.offload_config))
 
@@ -836,12 +843,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.cudagraph_manager, self.max_num_tokens
             )
         check_attention_cp_compatibility(self.vllm_config, target_attn_layer_names)
+        # With the prep overlap the drafter reads its own copies of the gathered
+        # block tables and slot mappings.
+        self.prep_overlap = attach_prep_overlap(self)
+        drafter_block_tables = self.block_tables
+        if self.prep_overlap is not None:
+            drafter_block_tables = self.prep_overlap.make_drafter_block_tables(
+                self.block_tables
+            )
         if isinstance(self.speculator, DraftModelSpeculator):
             # HACK(woosuk)
             self.speculator.set_attn(
                 self.model_state,
                 self.kv_cache_config,
-                self.block_tables,
+                drafter_block_tables,
                 self.input_buffers,
                 self.attn_groups,
                 self.kernel_block_sizes,
@@ -1491,6 +1506,49 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_reqs, num_toks, max_query_len, decode_graph_eligible
         )
 
+    def _prep_overlap_static_ok(
+        self,
+        scheduler_output: SchedulerOutput,
+        batch_req_state: "BatchReqState",
+        batch_desc: BatchExecutionDescriptor,
+    ) -> bool:
+        """A step whose prep may run on the side stream: a pure decode replayed as a
+        FULL graph with a recorded metadata build, in the plain TP configuration (no
+        new request, prefill, structured output, connector, LoRA, PP, CP,
+        micro-batching, adaptive verification, embeddings input or fast prefill)."""
+        if (
+            batch_req_state.has_prefill
+            or scheduler_output.scheduled_new_reqs
+            or scheduler_output.has_structured_output_requests
+            or batch_desc.cg_mode != CUDAGraphMode.FULL
+            or batch_desc.num_ubatches > 1
+            or self.pcp_manager is not None
+            or self.dcp_size > 1
+            or self.lora_config
+            or not (self.is_first_pp_rank and self.is_last_pp_rank)
+            or self.uses_inputs_embeds
+            or self.adaptive_verification is not None
+            or self.fast_prefill is not None
+            or self.aux_output_connector is not None
+            or self.kv_connector is not NO_OP_KV_CONNECTOR
+        ):
+            return False
+        graphs = getattr(self.model_state, "graphs", None)
+        if graphs is not None:
+            q = batch_req_state.num_scheduled_tokens
+            if not (q == q[0]).all():
+                return False
+            n = len(batch_req_state.req_ids)
+            key = (
+                n,
+                batch_desc.num_reqs or n,
+                batch_req_state.num_tokens,
+                max(batch_req_state.num_tokens, batch_desc.num_tokens),
+            )
+            if key not in getattr(graphs, "_graphs", {}):
+                return False
+        return True
+
     def prepare_inputs(
         self,
         scheduler_output: SchedulerOutput,
@@ -1613,7 +1671,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Some input token ids are directly read from the last sampled tokens
         # and draft tokens. Also, get the logits indices to sample tokens from.
-        logits_indices = combine_sampled_and_draft_tokens(
+        combine_args = (
             self.input_buffers.input_ids,
             idx_mapping,
             self.req_states.last_sampled_tokens,
@@ -1625,6 +1683,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             total_num_logits,
             self.model_state.num_new_sampled_tokens_per_step,
         )
+        if self._defer_combine:
+            # The one prep kernel that reads the drafts runs on the main stream at
+            # point B.
+            logits_indices = None
+            self._combine_args = combine_args
+        else:
+            logits_indices = combine_sampled_and_draft_tokens(*combine_args)
 
         fast_prefill = None
         if self.fast_prefill is not None:
@@ -1875,6 +1940,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
+        # Prep overlap: the drafter's fork flag; the staged block-table writes wait for
+        # the step's prep (side stream on an overlapped step, else the main stream at
+        # the same place in stream order).
+        _ov = self.prep_overlap
+        _ov_fresh = _ov.begin_step() if _ov is not None else False
+        _ov_defer = _ov is not None and not dummy_run
         if not dummy_run:
             self.draft_tokens_handler.begin_step(scheduler_output)
             # Update the request states.
@@ -1887,13 +1958,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # add_requests initializes RoPE positions from CPU metadata first.
                 for req_id, updates in scheduler_output.encoder_input_updates.items():
                     self.encoder_cache.update_encoder_inputs(req_id, updates)
-            self.block_tables.apply_staged_writes()
+            if not _ov_defer:
+                self.block_tables.apply_staged_writes()
             if self.aux_output_connector is not None:
                 # Register this step before the GPU forward.
                 self.aux_output_connector.begin_step(
                     scheduler_output.aux_output_connector_metadata
                 )
             if scheduler_output.total_num_scheduled_tokens == 0:
+                if _ov_defer:
+                    self.block_tables.apply_staged_writes()
                 # No need to run the model.
                 empty_output = self.kv_connector.no_forward(scheduler_output)
                 return self._merge_ec_connector_no_forward(
@@ -1951,6 +2025,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
         if batch_desc.num_tokens == 0:
+            if _ov_defer:
+                self.block_tables.apply_staged_writes()
             # All DP ranks have zero tokens to run.
             empty_output = self.kv_connector.no_forward(scheduler_output)
             return self._merge_ec_connector_no_forward(scheduler_output, empty_output)
@@ -1962,9 +2038,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if self.observability_config.cudagraph_metrics:
                 cudagraph_stats = make_cudagraph_stats(batch_desc, num_toks)
             assert batch_req_state is not None
+            # Prep overlap point A: an eligible step's prep runs on the side stream
+            # after the previous drafter's fork.
+            if _ov is not None and _ov.eligible(
+                _ov_fresh,
+                self._prep_overlap_static_ok(
+                    scheduler_output, batch_req_state, batch_desc
+                ),
+            ):
+                _ov.enter_side()
+                self._defer_combine = True
+            if _ov_defer:
+                self.block_tables.apply_staged_writes()
             input_batch = self.prepare_inputs(
                 scheduler_output, batch_req_state, batch_desc, num_active_loras
             )
+            self._defer_combine = False
             block_tables, slot_mappings = self.prepare_attn(input_batch)
             # Mamba prefix-cache pre-copy: migrate recurrent state across block
             # boundaries before the forward. Runs only on real batches, and
@@ -2167,6 +2256,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             n = input_batch.num_tokens_after_padding
             model_inputs["intermediate_tensors"] = self.intermediate_tensors[:n]
             del intermediate_tensors
+
+        # Prep overlap point B: back on the main stream, which waits for the prep, then
+        # the token combine; a serial step (or a dummy one) refreshes the drafter's
+        # table copy here, after the metadata build.
+        if _ov is not None:
+            if _ov.overlap_now:
+                _ov.leave_side(input_batch)
+                assert self._combine_args is not None
+                input_batch.logits_indices = combine_sampled_and_draft_tokens(
+                    *self._combine_args
+                )
+                self._combine_args = None
+            else:
+                _ov.copy_private_serial()
 
         # Update the EPLB meta.
         ubatch_slices = ubatch_state.slices if ubatch_state is not None else None
@@ -2444,6 +2547,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             spec_hidden_states = get_drafter_hidden_states(
                 self.model, draft_hidden_states
             )
+            if self.prep_overlap is not None:
+                self.prep_overlap.before_propose()
             with self.draft_context():
                 draft_tokens = self.speculator.propose(
                     input_batch,
@@ -2476,7 +2581,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.num_speculative_steps > 0:
             # Spec-decode and diffusion LLMs both use draft tokens but the latter does
             # not have a speculator (i.e. self.speculator is None)
-            draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
+            if (
+                self.prep_overlap is not None
+                and not input_batch.has_structured_output_reqs
+                and self.pp_handler is None
+            ):
+                # Without structured outputs or PP only the drafts' width is read
+                # here, so skip the gather.
+                draft_tokens = self.req_states.draft_tokens[: input_batch.num_reqs]
+            else:
+                draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
             self.draft_tokens_handler.set_draft_tokens(
                 input_batch, draft_tokens[:, :num_spec_tokens]
             )

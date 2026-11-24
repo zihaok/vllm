@@ -36,12 +36,14 @@ from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import (
 )
 from vllm.models.deepseek_v41.sparse_mla import DeepseekV4FlashMLAMetadataBuilder
 from vllm.platforms import current_platform
+from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import current_stream
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadataBuilder
 from vllm.v1.attention.backends.mla.sparse_indexer import (
     DeepseekV41SparseIndexerMetadataBuilder,
 )
 from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.gpu.prep_overlap import metadata_graph_pool
 from vllm.v1.worker.utils import AttentionGroup
 
 logger = init_logger(__name__)
@@ -185,7 +187,10 @@ class AttnMetadataCudaGraphs:
         graph = torch.cuda.CUDAGraph()
         with (
             capture_pool(
-                current_platform.get_global_graph_pool(), self._vllm_config
+                # A private pool: the replays run beside the drafter graph
+                # (prep_overlap.py).
+                metadata_graph_pool(),
+                self._vllm_config,
             ) as pool,
             torch.cuda.graph(graph, pool),
         ):
