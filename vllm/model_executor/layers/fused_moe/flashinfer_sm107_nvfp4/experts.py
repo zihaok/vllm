@@ -56,11 +56,13 @@ from . import layout
 from .compatibility import ensure_quack_compatibility
 from flashinfer.moe_ep.sm107_nvfp4 import (
     bucket_for,
-    decode_kernel,
     geometry_unsupported_reason,
     l2_margin,
-    layer_buckets,
     scale_multiplier,
+)
+from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe.shim import (
+    submission_config as _fi_config,
+    submission_genphase as _fi_genphase,
 )
 from .eplb import PLUGIN as _NVFP4_PLUGIN
 from .eplb import UNSUPPORTED_EPLB_COMMUNICATORS as _NVFP4_UNSUPPORTED_EPLB  # noqa: F401 (tests classify with it)
@@ -76,6 +78,10 @@ _ROUTED_NAMES = (
 # Per-slot fp32 buffers derived from weight_scale_2 that EPLB must move with the experts (appended to the views).
 _EPLB_ALPHA_NAMES = ("_fc1_alpha", "_fc2_alpha")
 _eplb_logged: set[tuple] = set()
+# The generation-phase kernel's per-rank token limit and its tuned-table coverage.
+GENPHASE_MAX_TOKENS = _fi_config.GENPHASE_MAX_TOKENS
+GENPHASE_TUNED_SHAPE = _fi_genphase.TUNED_SHAPE
+GENPHASE_TUNED_EPS = _fi_genphase.TUNED_EPS
 
 
 def is_nvfp4_routed_layer(vllm_config: Any, prefix: str) -> bool:
@@ -132,6 +138,88 @@ def eplb_model_key(vllm_config: Any, prefix: str) -> str:
     return f"{root}:{'target' if int(match.group(1)) < num_layers else 'draft'}"
 
 
+def genphase_unsupported_reason(
+    *,
+    hidden: int,
+    intermediate: int,
+    logical_experts: int,
+    topk: int,
+    ep_size: int,
+    shared_intermediate: int,
+) -> str | None:
+    """Why the generation-phase kernel cannot serve this layer (None: it can).
+
+    The capability checks ``GenphaseRuntime`` makes before it allocates: its
+    tuned tables cover one MoE shape, the EP sizes they were tuned at, and one
+    shared expert of the routed width.
+    """
+    shape = (hidden, intermediate, logical_experts, topk)
+    if shape != GENPHASE_TUNED_SHAPE:
+        return f"tuned for {GENPHASE_TUNED_SHAPE} (H, I, logical experts, top-k)"
+    if ep_size not in GENPHASE_TUNED_EPS:
+        return f"tuned for EP {GENPHASE_TUNED_EPS}, not EP{ep_size}"
+    if shared_intermediate != intermediate:
+        return "one shared expert of the routed width expected"
+    return None
+
+
+def call_buckets(
+    max_num_tokens: int, *, genphase: bool
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """``(generation-phase buckets, general buckets)`` of a layer.
+
+    Every call pads to the smallest bucket that holds it. Buckets up to
+    ``GENPHASE_MAX_TOKENS`` run the generation-phase kernel when it supports the
+    layer (``genphase``); the general kernel takes the buckets above them, and
+    every bucket when it does not. The kernel is chosen per bucket, so a server
+    whose budget (``max_num_tokens``) exceeds ``GENPHASE_MAX_TOKENS`` still runs
+    its smaller calls on the generation-phase kernel.
+    """
+    if not genphase:
+        return (), _fi_config.token_buckets(max_num_tokens)
+    small = _fi_config.genphase_buckets(min(max_num_tokens, GENPHASE_MAX_TOKENS))
+    if max_num_tokens <= small[-1]:
+        return small, ()
+    large = tuple(b for b in _fi_config.token_buckets(max_num_tokens) if b > small[-1])
+    return small, large
+
+
+class PerBucketRuntime:
+    """Generation-phase runtime for its buckets, general runtime above them.
+
+    Both runtimes stage from the same layer weights and EPLB map. A call goes to
+    the runtime that owns its bucket; every EP rank picks the same bucket, so
+    every rank launches the same kernel.
+    """
+
+    kernel_kind = "per_bucket"
+
+    def __init__(self, genphase: Any, general: Any) -> None:
+        self.genphase, self.general = genphase, general
+        top = genphase.max_tokens
+        larger = tuple(b for b in general.buckets if b > top)
+        self.buckets = tuple(genphase.buckets) + larger
+        self.max_tokens = self.buckets[-1]
+        self.num_experts = general.num_experts
+        self.num_local_experts = general.num_local_experts
+        # vLLM's DeepGEMM warmup reads ``get_symm_buffer().x.device``
+        self.x = general.x
+
+    def compile_all(self, layer_kwargs: dict) -> None:
+        self.genphase.compile_all(layer_kwargs)
+        self.general.compile_all(layer_kwargs)
+
+    def bucket(self, num_tokens: int) -> int:
+        return bucket_for(self.buckets, num_tokens)
+
+    def run(self, x, topk_ids, topk_weights, is_padding, *, bucket: int, **kwargs):
+        small = bucket <= self.genphase.max_tokens
+        runtime = self.genphase if small else self.general
+        return runtime.run(
+            x, topk_ids, topk_weights, is_padding, bucket=bucket, **kwargs
+        )
+
+
 class VllmNvfp4MegaMoEExperts(DeepGemmMegaMoEExperts):
     """NVFP4 routed experts and a fused MXFP8 shared expert via FlashInfer."""
 
@@ -176,11 +264,30 @@ class VllmNvfp4MegaMoEExperts(DeepGemmMegaMoEExperts):
         self._ws2_13 = torch.zeros(self.num_logical_experts, 2, dtype=torch.float32)
         self._nvfp4_weights = None
         self._nvfp4_kwargs = None
-        self._nvfp4_buckets = layer_buckets(self.max_num_tokens)
+        reason = genphase_unsupported_reason(
+            hidden=self.hidden_size,
+            intermediate=self.intermediate_size,
+            logical_experts=self.num_logical_experts,
+            topk=self.top_k,
+            ep_size=self.num_experts // self.num_local_experts,
+            shared_intermediate=self.num_shared_experts * self.intermediate_size,
+        )
+        split = call_buckets(self.max_num_tokens, genphase=reason is None)
+        self._nvfp4_split = split
+        self._nvfp4_buckets = tuple(sorted(split[0] + split[1]))
+        if reason is not None:
+            logger.info(
+                "%s: NVFP4 MegaMoE generation-phase kernel not used (%s)",
+                self.prefix,
+                reason,
+            )
         self._eplb_enabled = bool(parallel_config.enable_eplb)
         logger.info(
-            "%s: NVFP4 MegaMoE (NVIDIA Rubin kernel, W4A4 routed + fused MXFP8 shared expert), buckets %s",
-            self.prefix, self._nvfp4_buckets,
+            "%s: NVFP4 MegaMoE (NVIDIA Rubin kernel, W4A4 routed + fused MXFP8 "
+            "shared expert), generation-phase buckets %s, general buckets %s",
+            self.prefix,
+            self._nvfp4_split[0],
+            self._nvfp4_split[1],
         )
         if self._eplb_enabled:
             key = (self.num_experts, self.num_logical_experts, self.num_local_experts)
@@ -432,18 +539,39 @@ class VllmNvfp4MegaMoEExperts(DeepGemmMegaMoEExperts):
         runtime = self._nvfp4_runtimes.get(key)
         if runtime is None:
             ensure_quack_compatibility()
-            if decode_kernel(self.max_num_tokens) == "genphase":
-                from flashinfer.moe_ep.sm107_nvfp4 import GenphaseRuntime as Runtime
-            else:
-                from flashinfer.moe_ep.sm107_nvfp4 import Nvfp4MegaMoERuntime as Runtime
+            from flashinfer.moe_ep.sm107_nvfp4 import (
+                GenphaseRuntime,
+                Nvfp4MegaMoERuntime,
+            )
 
-            runtime = Runtime(
-                ep_group=ep_group, num_experts=self.num_experts, hidden=self.hidden_size,
+            shared_intermediate = self.intermediate_size * self.num_shared_experts
+            args = dict(
+                ep_group=ep_group,
+                num_experts=self.num_experts,
+                hidden=self.hidden_size,
                 intermediate=self.intermediate_size,
-                shared_intermediate=self.intermediate_size * self.num_shared_experts, topk=self.top_k,
-                clamp=self.activation.clamp, max_num_tokens=self.max_num_tokens,
+                shared_intermediate=shared_intermediate,
+                topk=self.top_k,
+                clamp=self.activation.clamp,
                 num_logical_experts=self.num_logical_experts,
             )
+            small, large = self._nvfp4_split
+            genphase = general = None
+            if small:
+                genphase_tokens = min(self.max_num_tokens, GENPHASE_MAX_TOKENS)
+                genphase = GenphaseRuntime(**args, max_num_tokens=genphase_tokens)
+            if large or not small:
+                budget = self.max_num_tokens
+                general = Nvfp4MegaMoERuntime(**args, max_num_tokens=budget)
+            if genphase is not None and general is not None:
+                runtime = PerBucketRuntime(genphase, general)
+            else:
+                runtime = genphase if genphase is not None else general
+            if tuple(runtime.buckets) != self._nvfp4_buckets:
+                raise RuntimeError(
+                    f"{self.prefix}: NVFP4 MegaMoE runtime buckets "
+                    f"{tuple(runtime.buckets)}, planned {self._nvfp4_buckets}"
+                )
             runtime.compile_all(self._nvfp4_kwargs)
             self._nvfp4_runtimes[key] = runtime
         # The kernel addresses experts by physical id over contiguous per-rank blocks: it must be built for this
