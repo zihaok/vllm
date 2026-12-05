@@ -2,10 +2,12 @@
 """FlashInfer MXFP4 W4A4 DSpark experts for the native DeepSeek-V4.1 path."""
 
 from bisect import bisect_left
+from typing import Any
 
 import torch
 
 import vllm.envs as envs
+from vllm.config import VllmConfig
 from vllm.distributed import get_ep_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
@@ -18,9 +20,35 @@ logger = init_logger(__name__)
 
 
 class FlashInferSm107W4A4DraftExperts(DeepGemmMegaMoEExperts):
-    """Load the checkpoint's packed MXFP4 unchanged and quantize only at runtime."""
+    """Load the checkpoint's packed MXFP4 unchanged and quantize only at runtime.
+
+    Not EPLB-aware: `forward` hands logical expert ids to FlashInfer without
+    EPLB's logical-to-physical map or load recording, and FlashInfer packed its
+    weights at the first forward (copying some tensors, viewing others), so an
+    in-place EPLB move leaves moved slots computing with mismatched weights.
+    `dspark_draft_supports_eplb` keeps these drafts out of EPLB; the checks
+    below fail loudly if EPLB ever reaches them anyway.
+    """
 
     uses_flashinfer_w4a4 = True
+
+    def __init__(self, vllm_config: VllmConfig, **kwargs: Any) -> None:
+        if vllm_config.parallel_config.enable_eplb:
+            raise RuntimeError(
+                f"{kwargs.get('prefix', '')}: FlashInfer SM107 W4A4 DSpark draft "
+                "experts do not support EPLB, but the draft was built with EPLB "
+                "enabled. Set speculative_config.draft_enable_eplb=false or "
+                "unset VLLM_DSV41_FLASHINFER_W4A4_DRAFT."
+            )
+        super().__init__(vllm_config, **kwargs)
+
+    def set_eplb_state(self, *args: Any, **kwargs: Any) -> None:
+        # Only EPLB registration (MixtureOfExperts.set_eplb_state) calls this.
+        raise RuntimeError(
+            f"{self.prefix}: FlashInfer SM107 W4A4 DSpark draft experts cannot "
+            "be registered with EPLB; dspark_draft_supports_eplb() should have "
+            "kept this draft out of EPLB."
+        )
 
     def _kernel_fuses_shared_experts(self, spec: MegaMoEWeightSpec) -> bool:
         return spec.dtype == torch.float8_e4m3fn and spec.scale_group_k == 32

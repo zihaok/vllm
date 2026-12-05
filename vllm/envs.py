@@ -1223,6 +1223,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Use the bundled SM107 MXFP8 x MXFP4 backend for DSpark draft layers
     # when the target uses the native FlashInfer Rubin MegaMoE backend.
+    # Those experts cannot follow EPLB, so this also keeps EPLB off for the
+    # DeepSeek-V4.1 DSpark draft on SM107 (see dspark_draft_supports_eplb);
+    # target EPLB is unaffected.
     "VLLM_DSV41_FLASHINFER_W4A4_DRAFT": lambda: os.getenv(
         "VLLM_DSV41_FLASHINFER_W4A4_DRAFT", "0"
     ) == "1",

@@ -2,11 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from typing import TYPE_CHECKING, Any
 
+import vllm.envs as envs
 from vllm.config.speculative import (
     _MINIMAX_M3_MODEL_TYPES,
     _QWEN3_OMNI_DSPARK_ARCHITECTURE,
     _validate_qwen3_omni_dspark,
 )
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.eagle.config import (
@@ -16,10 +18,39 @@ from vllm.v1.worker.gpu.spec_decode.eagle.config import (
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
 
+logger = init_logger(__name__)
+
+
+def dspark_draft_uses_flashinfer_w4a4(draft_model_config: "ModelConfig") -> bool:
+    """Whether the DeepSeek-V4.1 DSpark draft's routed experts may run on
+    `FlashInferSm107W4A4DraftExperts` (VLLM_DSV41_FLASHINFER_W4A4_DRAFT=1).
+
+    Those experts cannot follow EPLB: their forward hands logical expert ids to
+    FlashInfer without EPLB's logical-to-physical map or load recording, and
+    FlashInfer packed its weights at the first forward (copying some tensors,
+    viewing others), so moving experts in place corrupts the draft. The target
+    still verifies, so only acceptance drops. `DeepseekV4MoE` builds them only
+    when the target runs flashinfer_sm107_nvfp4_mega_moe (DeepSeek-V4.1 NVFP4
+    on SM107), but draft EPLB is resolved before
+    `KernelConfig.set_platform_defaults` picks that backend. So this reads only
+    the flag, the draft model type and the device: it may also hold for a draft
+    that ends up on other experts, which then just runs without EPLB, as
+    DeepSeek-V4.1 drafts did before draft EPLB existed.
+    """
+    if not envs.VLLM_DSV41_FLASHINFER_W4A4_DRAFT:
+        return False
+    if getattr(draft_model_config.hf_config, "model_type", None) != "deepseek_v41":
+        return False
+    # Same check as KernelConfig.set_platform_defaults. On CUDA it is answered
+    # by NVML and cached, so it does not initialize CUDA.
+    return current_platform.is_device_capability((10, 7))
+
 
 def dspark_draft_supports_eplb(draft_model_config: "ModelConfig") -> bool:
     """Return whether a DSpark draft should register with EPLB here."""
     if current_platform.is_rocm():
+        return False
+    if dspark_draft_uses_flashinfer_w4a4(draft_model_config):
         return False
     return getattr(draft_model_config.hf_config, "model_type", None) in (
         "deepseek_v4",
@@ -45,6 +76,15 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
 
     @classmethod
     def supports_draft_eplb(cls, draft_model_config: "ModelConfig") -> bool:
+        # Asked only with target EPLB on and draft EPLB requested: first while
+        # SpeculativeConfig is validated, then at EPLB registration.
+        if dspark_draft_uses_flashinfer_w4a4(draft_model_config):
+            logger.warning_once(
+                "EPLB is disabled for the DeepSeek-V4.1 DSpark draft model: "
+                "VLLM_DSV41_FLASHINFER_W4A4_DRAFT=1 runs its routed experts on "
+                "FlashInfer SM107 W4A4 MegaMoE, which cannot follow EPLB expert "
+                "rearrangement. EPLB remains enabled for the target model."
+            )
         return dspark_draft_supports_eplb(draft_model_config)
 
     @classmethod
