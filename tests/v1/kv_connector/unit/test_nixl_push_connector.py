@@ -20,11 +20,12 @@ requiring a real NIXL agent or network:
 
 from __future__ import annotations
 
+import itertools
 import logging
 import queue
 import threading
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from concurrent.futures import Future
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -35,6 +36,9 @@ import pytest
 from vllm.distributed.kv_transfer.kv_connector.utils import TransferTopology
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+    push_worker as push_worker_module,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     NixlBaseConnectorWorker,
@@ -364,6 +368,28 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._push_writer_wake = threading.Event()
         w._push_writer_stop = threading.Event()
         w._push_writer_thread = None
+        # Push fence / push-on-registration state (no CUDA events here).
+        w._push_fences = False
+        w._step_fences = deque()
+        w._step_fences_lock = threading.Lock()
+        w._push_on_registration = False
+        w._fenced_pushes = {}
+        w._registration_pushes = {}
+        w._registration_push_ttl = 60.0
+        w._last_registration_push_prune = 0.0
+        w._push_finished_last_steps = {}
+        w._probed_handles = set()
+        w._unprobed_writes = False
+        w._push_counts = dict.fromkeys(push_worker_module._PUSH_COUNT_KEYS, 0)
+        w._push_counts_logged = None
+        w._push_counts_log_at = 0.0
+        w._pushed = set()
+        w._seen_registration_fields = False
+        w._logged_errors = set()
+        w._push_writer_poll_s = push_worker_module._PUSH_WRITER_POLL_INTERVAL_MS / 1e3
+        w.use_host_buffer = False
+        w.device_id = 0
+        w.writer_device_calls = 0
 
         # Base worker fields touched by start_load_kv / _get_new_notifs.
         w._recving_metadata = {}
@@ -418,6 +444,10 @@ class _StubWriterWorker(NixlPushConnectorWorker):
     ) -> None:  # pragma: no cover - exercised through tests
         # Track the call instead of issuing real WRITEs.
         self.start_push_calls.append((request_id, local_block_ids, registration_data))
+
+    def _set_writer_device(self) -> None:
+        # No device in these tests; count the call.
+        self.writer_device_calls += 1
 
 
 def _registration_data(
@@ -2148,3 +2178,779 @@ def test_layer_handshake_rejects_unsupported_geometry(
     assert not worker.kv_caches_base_addr
     with pytest.raises(KeyError):
         worker.transfer_topo.get_engine_info(metadata.engine_id)
+
+
+# ----------------------------------------------------------------- #
+#  Push fence and push on the registration                          #
+# ----------------------------------------------------------------- #
+
+
+def _sched_output(num_scheduled_tokens: dict[str, int]) -> MagicMock:
+    out = MagicMock()
+    out.scheduled_new_reqs = []
+    out.scheduled_cached_reqs = MagicMock(req_ids=[], resumed_req_ids=set())
+    out.num_scheduled_tokens = num_scheduled_tokens
+    return out
+
+
+def _build_meta(sched, num_scheduled_tokens: dict[str, int]) -> NixlConnectorMetadata:
+    with patch.object(
+        sched.__class__.__mro__[1],
+        "build_connector_meta",
+        return_value=NixlConnectorMetadata(),
+    ):
+        return sched.build_connector_meta(_sched_output(num_scheduled_tokens))
+
+
+class TestPushStepNumbering:
+    """The P scheduler numbers steps and reports a request's last step."""
+
+    def _p_request(self, sched, rid: str):
+        req = _make_request(request_id=rid, is_d_side=False)
+        sched.update_state_after_alloc(req, _BlocksMock(([1, 2],)), 0)
+        return req
+
+    def test_last_step_is_the_last_step_that_scheduled_the_request(self):
+        sched = make_nixl_push_scheduler()
+        _stub_sw_clipping(sched)
+        req = self._p_request(sched, "p-1")
+        seqs = []
+        for scheduled in ({"p-1": 64}, {}, {"p-1": 1, "x": 1}, {"x": 1}):
+            seqs.append(_build_meta(sched, scheduled).push_step_seq)
+        assert seqs == sorted(set(seqs)) and seqs[0] > 0
+
+        _, params = sched.request_finished(req, ([4, 5],))
+        assert params is not None
+        assert params["remote_last_step"] == seqs[2]
+        assert params["remote_block_ids"] == ([4, 5],)
+        meta = _build_meta(sched, {})
+        assert meta.push_step_seq > seqs[-1]
+        assert meta.push_finished_blocks == {"p-1": ([4, 5],)}
+        assert meta.push_finished_last_steps == {"p-1": seqs[2]}
+        # Nothing is kept for the finished request.
+        assert sched._push_last_step == {}
+        assert sched._newly_finished_last_steps == {}
+
+    def test_rescheduling_keeps_the_step_count(self):
+        sched = make_nixl_push_scheduler()
+        _stub_sw_clipping(sched)
+        req = self._p_request(sched, "p-2")
+        seq = _build_meta(sched, {"p-2": 8}).push_step_seq
+        # Preempted and scheduled again: update_state_after_alloc runs again.
+        sched.update_state_after_alloc(req, _BlocksMock(([1, 2],)), 0)
+        _, params = sched.request_finished(req, ([3],))
+        assert params is not None and params["remote_last_step"] == seq
+
+    def test_unfinished_request_reports_nothing_and_keeps_nothing(self):
+        sched = make_nixl_push_scheduler()
+        _stub_sw_clipping(sched)
+        req = self._p_request(sched, "p-3")
+        _build_meta(sched, {"p-3": 8})
+        req.status = MagicMock()  # aborted / not a finished state
+        delay, params = sched.request_finished(req, ([3],))
+        assert (delay, params) == (False, None)
+        assert sched._push_last_step == {}
+        assert sched._newly_finished_last_steps == {}
+
+    def test_consumer_scheduler_does_not_number_steps(self):
+        sched = make_nixl_push_scheduler()
+        sched._number_push_steps = False
+        assert _build_meta(sched, {"r": 1}).push_step_seq == 0
+
+    @pytest.mark.parametrize("p_sent_last_step", [True, False])
+    def test_d_registration_carries_p_fields_only_when_p_sent_them(
+        self, p_sent_last_step
+    ):
+        sched = make_nixl_push_scheduler()
+        _stub_sw_clipping(sched)
+        req = _make_request(request_id="d-1", remote_request_id="p-1")
+        req.kv_transfer_params["remote_block_ids"] = [[4, 5, 6]]
+        if p_sent_last_step:
+            req.kv_transfer_params["remote_last_step"] = 42
+        sched.update_state_after_alloc(req, _BlocksMock(([10, 11],)), 48)
+
+        reg = sched._push_pending_registrations["d-1"]
+        p_fields = {"remote_request_id", "remote_block_ids", "remote_last_step"}
+        if p_sent_last_step:
+            assert {k: reg[k] for k in p_fields} == {
+                "remote_request_id": "p-1",
+                "remote_block_ids": [[4, 5, 6]],
+                "remote_last_step": 42,
+            }
+        else:
+            assert not p_fields & reg.keys()
+        # D's own receive bookkeeping is unchanged.
+        assert req.kv_transfer_params["remote_block_ids"] == ()
+        assert sched._reqs_need_recv["d-1"][1] == ([10, 11],)
+
+
+class _FakeFence:
+    def __init__(self, done: bool = False):
+        self.done = done
+
+    def query(self) -> bool:
+        return self.done
+
+
+class _FencedWriterWorker(_StubWriterWorker):
+    """Stub writer whose pushes assert that their fence has completed."""
+
+    @classmethod
+    def fresh(cls) -> _FencedWriterWorker:
+        w = super().fresh()
+        w._push_fences = True
+        w._push_on_registration = True
+        w.fence_ok_at_push: list[bool] = []
+        return w
+
+    def _do_start_push_kv(self, request_id, local_block_ids, registration_data):
+        last = getattr(self, "required_fence_step", None)
+        if last is not None:
+            self.fence_ok_at_push.append(
+                any(seq > last and ev.done for seq, ev in self._step_fences)
+            )
+        super()._do_start_push_kv(request_id, local_block_ids, registration_data)
+
+
+_P_RID = "cmpl-p-0-aaaaaaaa"
+_D_RID = "cmpl-p-0-bbbbbbbb"
+_LAST = 7
+_P_BLOCKS = ([30, 31, 32], [40])
+
+
+def _early_reg(**overrides) -> dict[str, Any]:
+    reg = _registration_data(_D_RID)
+    reg.update(
+        remote_request_id=_P_RID,
+        remote_block_ids=[list(g) for g in _P_BLOCKS],
+        remote_last_step=_LAST,
+    )
+    reg.update(overrides)
+    return reg
+
+
+def _reg_notif(reg: dict[str, Any]) -> bytes:
+    return PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(reg)
+
+
+def _writer_pass(w: NixlPushConnectorWorker, notifs: tuple[bytes, ...] = ()) -> None:
+    """One writer-loop pass in the loop's order (steps 3, 3b, 4, 5)."""
+    while True:
+        try:
+            rid, blocks, last_step = w._finished_blocks_inbox.get_nowait()
+        except queue.Empty:
+            break
+        w._on_finished_blocks(rid, blocks, last_step)
+    while True:
+        try:
+            w._evict_push_state(w._evict_finished_inbox.get_nowait())
+        except queue.Empty:
+            break
+    for notif in notifs:
+        w._handle_push_reg_notif(notif)
+    w._start_fenced_pushes()
+
+
+def _fenced_p_worker() -> _FencedWriterWorker:
+    w = _FencedWriterWorker.fresh()
+    w._reqs_to_process.add(_P_RID)
+    w.required_fence_step = _LAST
+    # Fences exist up to the request's last step; the next one is pending.
+    w._step_fences = deque([(_LAST - 1, _FakeFence(True)), (_LAST, _FakeFence(True))])
+    return w
+
+
+def _complete_fence_after_last(w: _FencedWriterWorker) -> None:
+    w._step_fences.append((_LAST + 1, _FakeFence(True)))
+
+
+def _assert_no_push_state(w: NixlPushConnectorWorker) -> None:
+    assert w._fenced_pushes == {}
+    assert w._registration_pushes == {}
+    assert w._push_finished_blocks == {}
+    assert w._push_finished_last_steps == {}
+    assert w._pending_d_registrations == {}
+
+
+class TestPushOnRegistration:
+    def test_push_waits_for_the_fence_of_the_step_after_the_last_step(self):
+        w = _fenced_p_worker()
+        _writer_pass(w, (_reg_notif(_early_reg()),))
+        # Fences up to the last step do not order the push.
+        assert w.start_push_calls == []
+        w._step_fences.append((_LAST + 1, _FakeFence(False)))
+        _writer_pass(w)
+        assert w.start_push_calls == []
+        w._step_fences[-1][1].done = True
+        _writer_pass(w)
+        assert [c[0] for c in w.start_push_calls] == [_P_RID]
+        rid, blocks, reg = w.start_push_calls[0]
+        assert [list(g) for g in blocks] == [list(g) for g in _P_BLOCKS]
+        assert reg["request_id"] == _D_RID
+        assert w.fence_ok_at_push == [True]
+
+    def test_any_later_fence_orders_the_push(self):
+        w = _fenced_p_worker()
+        w._step_fences = deque([(_LAST + 5, _FakeFence(True))])
+        _writer_pass(w, (_reg_notif(_early_reg()),))
+        assert len(w.start_push_calls) == 1
+
+    @pytest.mark.parametrize("mismatch", [False, True])
+    def test_metadata_entry_after_the_push_is_dropped(self, mismatch, caplog):
+        w = _fenced_p_worker()
+        _complete_fence_after_last(w)
+        _writer_pass(w, (_reg_notif(_early_reg()),))
+        assert len(w.start_push_calls) == 1
+        late = ([30, 31, 99], [40]) if mismatch else _P_BLOCKS
+        w._finished_blocks_inbox.put((_P_RID, late, _LAST))
+        with caplog.at_level(logging.ERROR):
+            _writer_pass(w)
+        assert len(w.start_push_calls) == 1
+        assert ("differs from the step metadata" in caplog.text) is mismatch
+        _assert_no_push_state(w)
+
+    def test_metadata_entry_while_waiting_takes_over_the_push(self):
+        w = _fenced_p_worker()
+        _writer_pass(w, (_reg_notif(_early_reg()),))
+        w._finished_blocks_inbox.put((_P_RID, _P_BLOCKS, _LAST))
+        _writer_pass(w)
+        assert w.start_push_calls == []
+        assert w._fenced_pushes[_P_RID].early is False
+        _complete_fence_after_last(w)
+        _writer_pass(w)
+        assert len(w.start_push_calls) == 1
+        assert w.start_push_calls[0][1] == _P_BLOCKS
+        _assert_no_push_state(w)
+
+    def test_metadata_first_then_registration_is_fenced_too(self):
+        w = _fenced_p_worker()
+        w._finished_blocks_inbox.put((_P_RID, _P_BLOCKS, _LAST))
+        _writer_pass(w)
+        _writer_pass(w, (_reg_notif(_early_reg()),))
+        assert w.start_push_calls == []
+        _complete_fence_after_last(w)
+        _writer_pass(w)
+        assert len(w.start_push_calls) == 1
+        assert w.fence_ok_at_push == [True]
+        _assert_no_push_state(w)
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"remote_last_step": None},
+            {"remote_last_step": 0},
+            {"remote_request_id": None},
+            {"remote_block_ids": []},
+            {"remote_request_id": "not-live-here"},
+            # A transport that turned the step number into a float.
+            {"remote_last_step": float(_LAST)},
+            {"remote_last_step": "7"},
+        ],
+    )
+    def test_registration_without_usable_p_fields_keeps_the_old_path(self, overrides):
+        w = _fenced_p_worker()
+        _complete_fence_after_last(w)
+        _writer_pass(w, (_reg_notif(_early_reg(**overrides)),))
+        assert w.start_push_calls == []
+        assert _D_RID in w._pending_d_registrations
+        w._finished_blocks_inbox.put((_D_RID, _P_BLOCKS, _LAST))
+        _writer_pass(w)
+        assert len(w.start_push_calls) == 1
+        _assert_no_push_state(w)
+
+    def test_without_recorded_fences_only_the_metadata_path_pushes(self):
+        w = _fenced_p_worker()
+        w._step_fences = deque()
+        _writer_pass(w, (_reg_notif(_early_reg()),))
+        assert w.start_push_calls == []
+        # The metadata entry keeps the old order: it pushes at once.
+        w._finished_blocks_inbox.put((_P_RID, _P_BLOCKS, _LAST))
+        _writer_pass(w)
+        assert len(w.start_push_calls) == 1
+        _assert_no_push_state(w)
+
+    def test_released_before_its_fence_is_not_pushed(self, caplog):
+        w = _fenced_p_worker()
+        _writer_pass(w, (_reg_notif(_early_reg()),))
+        # Lease expired on the main thread; its eviction not yet drained.
+        w._reqs_to_process.discard(_P_RID)
+        _complete_fence_after_last(w)
+        caplog.set_level(logging.CRITICAL)
+        _writer_pass(w)
+        assert w.start_push_calls == []
+        w._finished_blocks_inbox.put((_P_RID, _P_BLOCKS, _LAST))
+        w._evict_finished_inbox.put(_P_RID)
+        _writer_pass(w)
+        assert w.start_push_calls == []
+        _assert_no_push_state(w)
+
+    def test_stale_registration_pushes_are_pruned(self):
+        w = _fenced_p_worker()
+        w._registration_pushes["old"] = (_P_BLOCKS, time.perf_counter() - 1e6)
+        w._registration_pushes["new"] = (_P_BLOCKS, time.perf_counter())
+        w._on_finished_blocks("other", _P_BLOCKS, None)
+        assert set(w._registration_pushes) == {"new"}
+
+    @pytest.mark.parametrize(
+        "order",
+        [
+            tuple(p) + ((e,) if e is not None else ())
+            for p in itertools.permutations(("reg", "meta", "fence"))
+            for e in (None, "expire")
+        ]
+        + [
+            ("meta", "expire", "reg", "fence"),
+            ("meta", "expire", "fence", "reg"),
+            ("reg", "meta", "expire", "fence"),
+            ("fence", "meta", "expire", "reg"),
+        ],
+    )
+    @pytest.mark.parametrize("p_fields", [True, False])
+    def test_any_event_order_pushes_once_after_the_fence_and_leaves_nothing(
+        self, order, p_fields
+    ):
+        """Events: "reg" = the PUSH_REG with P's fields arrives, "meta" = the
+        step metadata's entry arrives, "fence" = the fence of the step after
+        the last step completes, "expire" = the lease expires (after "meta":
+        the lease arrives with it). Without P's fields in the PUSH_REG (an
+        older D) the push waits for all three."""
+        w = _fenced_p_worker()
+        w._step_fences.append((_LAST + 1, _FakeFence(False)))
+        pushed_at: list[int] = []
+        for i, event in enumerate(order):
+            notifs: tuple[bytes, ...] = ()
+            if event == "reg":
+                reg = _early_reg() if p_fields else _registration_data(_D_RID)
+                notifs = (_reg_notif(reg),)
+            elif event == "meta":
+                w._finished_blocks_inbox.put((_P_RID, _P_BLOCKS, _LAST))
+            elif event == "fence":
+                w._step_fences[-1][1].done = True
+            elif event == "expire":
+                w._reqs_to_process.discard(_P_RID)
+                w._evict_finished_inbox.put(_P_RID)
+            before = len(w.start_push_calls)
+            _writer_pass(w, notifs)
+            pushed_at += [i] * (len(w.start_push_calls) - before)
+
+        needed = ("reg", "fence") if p_fields else ("reg", "meta", "fence")
+        push_ready = max(order.index(e) for e in needed)
+        expired = order.index("expire") if "expire" in order else len(order)
+        assert pushed_at == ([push_ready] if push_ready < expired else [])
+        assert all(w.fence_ok_at_push)
+        assert w._fenced_pushes == {}
+        assert w._registration_pushes == {}
+        assert w._push_finished_blocks == {}
+        assert w._push_finished_last_steps == {}
+        if push_ready < expired:
+            assert w._pending_d_registrations == {}
+
+    def test_writer_loop_pushes_on_the_registration(self):
+        """The real loop: a PUSH_REG with P's fields and a completed fence is
+        pushed without any step metadata and without a main-thread wake."""
+        w = _fenced_p_worker()
+        _complete_fence_after_last(w)
+        w.nixl_wrapper = MagicMock()
+        notifs = [{"p": [_reg_notif(_early_reg())]}]
+        w.nixl_wrapper.get_new_notifs.side_effect = lambda: (
+            notifs.pop() if notifs else {}
+        )
+        pushed = threading.Event()
+
+        def _push(rid, blocks, rd):
+            w.start_push_calls.append((rid, blocks, rd))
+            pushed.set()
+
+        w._do_start_push_kv = _push  # type: ignore[method-assign]
+        w._push_writer_wake.set()  # first pass only; it then self-polls
+        t = threading.Thread(target=w._push_writer_loop, daemon=True)
+        t.start()
+        try:
+            assert pushed.wait(timeout=2.0), "writer did not push on the PUSH_REG"
+        finally:
+            w._push_writer_stop.set()
+            w._push_writer_wake.set()
+            t.join(timeout=2)
+        assert [c[0] for c in w.start_push_calls] == [_P_RID]
+
+
+class TestPushFenceRecording:
+    def test_records_numbered_steps_only_and_keeps_the_newest(self):
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import push_worker
+
+        w = _StubWriterWorker.fresh()
+        w._push_fences = True
+        recorded: list[MagicMock] = []
+
+        def _event():
+            ev = MagicMock()
+            recorded.append(ev)
+            return ev
+
+        with (
+            patch.object(push_worker.torch.cuda, "Event", side_effect=_event),
+            patch.object(
+                push_worker.torch.cuda,
+                "is_current_stream_capturing",
+                return_value=False,
+            ),
+        ):
+            meta = NixlConnectorMetadata()
+            w.record_step_fence(meta)  # not numbered
+            assert recorded == []
+            for seq in range(1, push_worker._MAX_STEP_FENCES + 11):
+                meta.push_step_seq = seq
+                w.record_step_fence(meta)
+        assert all(ev.record.call_count == 1 for ev in recorded)
+        seqs = [seq for seq, _ in w._step_fences]
+        assert seqs == list(range(11, push_worker._MAX_STEP_FENCES + 11))
+
+    def test_no_fence_while_capturing_or_without_cuda(self):
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import push_worker
+
+        w = _StubWriterWorker.fresh()
+        meta = NixlConnectorMetadata()
+        meta.push_step_seq = 3
+        w._push_fences = False
+        w.record_step_fence(meta)
+        w._push_fences = True
+        with (
+            patch.object(push_worker.torch.cuda, "Event") as event,
+            patch.object(
+                push_worker.torch.cuda, "is_current_stream_capturing", return_value=True
+            ),
+        ):
+            w.record_step_fence(meta)
+        event.assert_not_called()
+        assert not w._step_fences
+
+    def test_start_load_kv_passes_each_entry_its_last_step(self):
+        w = _StubWriterWorker.fresh()
+        w._send_heartbeats = lambda metadata: None
+        meta = NixlConnectorMetadata()
+        meta.push_step_seq = 9
+        meta.push_finished_blocks = {"a": ([1],), "b": ([2],)}
+        meta.push_finished_last_steps = {"a": 7}
+        w.start_load_kv(meta)
+        got = [w._finished_blocks_inbox.get_nowait() for _ in range(2)]
+        # Without its last step, an entry is fenced on the step carrying it.
+        assert got == [("a", ([1],), 7), ("b", ([2],), 8)]
+
+
+class TestPushCompletionProbe:
+    def _worker(self) -> _StubWriterWorker:
+        w = TestPushWriterNotifs._pollable_worker()
+        w._sending_transfers["r"] = [1, 2]
+        w._reqs_to_process.add("r")
+        w._reqs_to_send["r"] = time.perf_counter() + 60
+        return w
+
+    def test_probe_checks_unseen_writes_under_the_lock_and_releases_nothing(self):
+        w = self._worker()
+        states = {1: "PROC", 2: "DONE"}
+        checked: list[int] = []
+
+        def _check(handle):
+            assert w._sending_transfers_lock.locked()
+            checked.append(handle)
+            return states[handle]
+
+        w.nixl_wrapper.check_xfer_state.side_effect = _check
+        w._probe_sending_transfers()
+        assert sorted(checked) == [1, 2]
+        assert w._probed_handles == {("r", 2)} and w._unprobed_writes is True
+        w._probe_sending_transfers()
+        assert sorted(checked) == [1, 1, 2]
+        states[1] = "DONE"
+        w._probe_sending_transfers()
+        assert w._unprobed_writes is False
+        w.nixl_wrapper.release_xfer_handle.assert_not_called()
+        # The main thread still owns completion: same result as without probes.
+        assert w.get_transfer_results().finished_sending == {"r"}
+        assert w.nixl_wrapper.release_xfer_handle.call_count == 2
+        w._probe_sending_transfers()
+        assert w._probed_handles == set() and w._unprobed_writes is False
+
+    def test_probe_errors_are_left_to_the_main_thread(self):
+        w = self._worker()
+        w.nixl_wrapper.check_xfer_state.side_effect = RuntimeError("boom")
+        w._probe_sending_transfers()
+        assert w._probed_handles == {("r", 1), ("r", 2)}
+        w.nixl_wrapper.check_xfer_state.side_effect = ["ERR", "DONE"]
+        assert w.get_transfer_results().finished_sending == set()
+        assert "r" in w._reqs_to_send
+
+    def test_timed_work(self):
+        w = _fenced_p_worker()
+        w._reqs_to_process.clear()
+        assert w._has_timed_work() is False
+        # A live P request with an older D (no P fields in its PUSH_REGs):
+        # the old event-driven wake, no 1 ms polling.
+        w._reqs_to_process.add(_P_RID)
+        assert w._has_timed_work() is False
+        _writer_pass(w, (_reg_notif(_registration_data("other-d")),))
+        assert w._has_timed_work() is False
+        # Once a PUSH_REG with P's fields was seen: poll while a live request
+        # is not pushed yet.
+        w._step_fences.append((_LAST + 1, _FakeFence(False)))
+        _writer_pass(w, (_reg_notif(_early_reg()),))
+        assert w._seen_registration_fields
+        assert w._has_timed_work() is True  # waits for its fence
+        w._step_fences[-1][1].done = True
+        _writer_pass(w)
+        assert w._pushed == {_P_RID} and w._fenced_pushes == {}
+        assert w._has_timed_work() is False  # every live request pushed
+        w._reqs_to_process.add("p-next")
+        assert w._has_timed_work() is True
+        w._reqs_to_process.discard("p-next")
+        w._unprobed_writes = True
+        assert w._has_timed_work() is True
+
+
+class TestPushCensus:
+    """The INFO census counts every push path and logs at a low rate."""
+
+    def test_counts_every_path(self, caplog):
+        caplog.set_level(logging.CRITICAL)
+        w = _fenced_p_worker()
+        _complete_fence_after_last(w)
+        # On the registration, then its metadata entry (a duplicate).
+        _writer_pass(w, (_reg_notif(_early_reg()),))
+        w._finished_blocks_inbox.put((_P_RID, ([30, 31, 99], [40]), _LAST))
+        _writer_pass(w)
+        # An older D: on the metadata.
+        w._reqs_to_process.add("p-old")
+        _writer_pass(w, (_reg_notif(_registration_data("p-old")),))
+        w._finished_blocks_inbox.put(("p-old", _P_BLOCKS, _LAST))
+        _writer_pass(w)
+        # Waiting for its fence when the lease expires, and released before it.
+        for rid in ("p-exp", "p-rel"):
+            w._reqs_to_process.add(rid)
+            w._step_fences.append((100, _FakeFence(False)))
+            _writer_pass(
+                w,
+                (_reg_notif(_early_reg(remote_request_id=rid, remote_last_step=100)),),
+            )
+        w._evict_finished_inbox.put("p-exp")
+        w._reqs_to_process.discard("p-rel")
+        w._step_fences.append((101, _FakeFence(True)))
+        _writer_pass(w)
+        assert w._push_counts == {
+            "registration": 1,
+            "metadata": 1,
+            "metadata_duplicate": 1,
+            "dropped_before_fence": 2,
+            "list_mismatch": 1,
+        }
+        assert len(w.start_push_calls) == 2
+
+    def test_logs_at_first_change_then_at_most_once_per_interval(self, caplog):
+        w = _StubWriterWorker.fresh()
+        logger_name = "vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker"
+        caplog.set_level(logging.INFO, logger=logger_name)
+
+        def lines():
+            return [
+                r for r in caplog.records if "NixlPushConnector pushes" in r.message
+            ]
+
+        w._log_push_counts()
+        assert lines() == []  # nothing pushed yet
+        w._push_counts["registration"] += 1
+        w._log_push_counts()
+        assert len(lines()) == 1
+        assert "on registration 1, on step metadata 0" in lines()[0].message
+        w._push_counts["registration"] += 1
+        w._log_push_counts()
+        assert len(lines()) == 1  # within the interval
+        w._push_counts_log_at -= push_worker_module._PUSH_COUNTS_LOG_INTERVAL_S
+        w._log_push_counts()
+        assert len(lines()) == 2 and "on registration 2" in lines()[1].message
+        w._push_counts_log_at -= push_worker_module._PUSH_COUNTS_LOG_INTERVAL_S
+        w._log_push_counts()
+        assert len(lines()) == 2  # unchanged counts are not logged again
+
+
+class TestPushOncePerRequest:
+    """Several PUSH_REGs for one P request (D TP > P TP: each D rank that maps
+    to this P rank registers) push it once; the rest are parked."""
+
+    @pytest.mark.parametrize(
+        "order",
+        [
+            ("meta", "regA", "regB"),
+            ("regA", "meta", "regB"),
+            ("regA", "regB", "meta"),
+            ("meta", "regA+regB"),
+            ("regA", "meta", "fence", "regB"),
+            ("regB", "fence", "regA", "meta"),
+        ],
+    )
+    def test_one_push_whatever_the_order(self, order):
+        w = _fenced_p_worker()
+        fence_late = "fence" in order
+        w._step_fences.append((_LAST + 1, _FakeFence(not fence_late)))
+        reg_a = _early_reg(request_id=_D_RID + "-r0")
+        reg_b = _early_reg(request_id=_D_RID + "-r1")
+        for ev in order:
+            if ev == "meta":
+                w._finished_blocks_inbox.put((_P_RID, _P_BLOCKS, _LAST))
+                _writer_pass(w)
+            elif ev == "fence":
+                w._step_fences[-1][1].done = True
+                _writer_pass(w)
+            elif ev == "regA+regB":
+                _writer_pass(w, (_reg_notif(reg_a), _reg_notif(reg_b)))
+            else:
+                _writer_pass(w, (_reg_notif(reg_a if ev == "regA" else reg_b),))
+        assert [c[0] for c in w.start_push_calls] == [_P_RID]
+        assert w.fence_ok_at_push == [True]
+        assert w._pushed == {_P_RID}
+        # The other registration is parked (the old idempotent behaviour) ...
+        assert len(w._pending_d_registrations) == 1
+        # ... and dropped with the request's state when it is done.
+        w._reqs_to_process.discard(_P_RID)
+        w._evict_finished_inbox.put(_P_RID)
+        _writer_pass(w)
+        _assert_no_push_state(w)
+        assert w._pushed == set()
+
+    @pytest.mark.parametrize("live", [False, True])
+    def test_same_new_format_registration_twice(self, live):
+        """The idempotency case with registrations that carry P's fields."""
+        w = _fenced_p_worker()
+        _complete_fence_after_last(w)
+        if not live:
+            w._reqs_to_process.clear()
+        notif = _reg_notif(_early_reg())
+        w._handle_push_reg_notif(notif)
+        w._start_fenced_pushes()
+        w._handle_push_reg_notif(notif)
+        w._start_fenced_pushes()
+        assert len(w.start_push_calls) == (1 if live else 0)
+        assert len(w._pending_d_registrations) == 1
+
+
+class TestPushWriterRobustness:
+    def test_writer_binds_its_device_first(self):
+        """The writer thread selects the worker's device (as the handshake
+        thread does) before any CUDA call; not with a host buffer."""
+        w = _StubWriterWorker.fresh()
+        with patch.object(push_worker_module.current_platform, "set_device") as sd:
+            NixlPushConnectorWorker._set_writer_device(w)
+            w.use_host_buffer = True
+            NixlPushConnectorWorker._set_writer_device(w)
+        sd.assert_called_once_with(0)
+        w.use_host_buffer = False
+        w.nixl_wrapper = MagicMock()
+        w.nixl_wrapper.get_new_notifs.return_value = {}
+        w._push_writer_stop.set()
+        w._push_writer_loop()
+        assert w.writer_device_calls == 1
+
+    def test_poll_period_is_the_configured_one(self):
+        w = _fenced_p_worker()
+        w._unprobed_writes = True
+        w._push_writer_poll_s = 0.0042
+        w.nixl_wrapper = MagicMock()
+        w.nixl_wrapper.get_new_notifs.return_value = {}
+        waits = []
+
+        def _wait(timeout=None):
+            waits.append(timeout)
+            w._push_writer_stop.set()  # one pass
+            return True
+
+        w._probe_sending_transfers = lambda: None  # keep the flag set
+        w._push_writer_stop.wait = _wait  # type: ignore[method-assign]
+        w._push_writer_loop()
+        assert waits == [0.0042]
+
+    @pytest.mark.parametrize(
+        "bad",
+        [[[1, "x"]], [1.0, 2.0], "abc", [[1], None], [], {"a": 1}, [[True]]],
+    )
+    def test_malformed_block_list_keeps_the_old_path(self, bad):
+        w = _fenced_p_worker()
+        _complete_fence_after_last(w)
+        _writer_pass(w, (_reg_notif(_early_reg(remote_block_ids=bad)),))
+        assert w.start_push_calls == []
+        assert _D_RID in w._pending_d_registrations
+
+    def test_one_bad_notif_does_not_drop_the_batch(self, caplog):
+        caplog.set_level(logging.CRITICAL)
+        w = _fenced_p_worker()
+        _complete_fence_after_last(w)
+        w._reqs_to_process.add("p-2")
+        orig = w._registration_push_request
+
+        def _boom(reg):
+            if reg.get("remote_request_id") == "p-bad":
+                raise RuntimeError("boom")
+            return orig(reg)
+
+        w._registration_push_request = _boom  # type: ignore[method-assign]
+        w.nixl_wrapper = MagicMock()
+        batch = [
+            _reg_notif(_early_reg(request_id="d-bad", remote_request_id="p-bad")),
+            b"HB:" + _P_RID.encode(),
+            _reg_notif(_early_reg()),
+            _reg_notif(_early_reg(request_id="d-2", remote_request_id="p-2")),
+        ]
+        w.nixl_wrapper.get_new_notifs.return_value = {"d": batch}
+
+        def _one_pass(timeout=None):  # either wait ends the loop after one pass
+            w._push_writer_stop.set()
+            return True
+
+        w._push_writer_stop.wait = _one_pass  # type: ignore[method-assign]
+        w._push_writer_wake.wait = _one_pass  # type: ignore[method-assign]
+        w._push_writer_loop()
+        assert sorted(c[0] for c in w.start_push_calls) == sorted([_P_RID, "p-2"])
+        assert w._pending_completion_notifs.get_nowait() == b"HB:" + _P_RID.encode()
+        assert len(w._logged_errors) == 1
+
+    def test_fence_errors_are_isolated_and_logged_once(self, caplog):
+        caplog.set_level(logging.CRITICAL)
+        w = _fenced_p_worker()
+        w._reqs_to_process.add("p-2")
+
+        class _Broken:
+            def query(self):
+                raise RuntimeError("cuda")
+
+        w._step_fences.append((_LAST + 1, _FakeFence(True)))
+        w._step_fences.append((50, _Broken()))
+        w._fenced_pushes["p-2"] = push_worker_module._FencedPush(
+            _P_BLOCKS, {}, 49, True
+        )
+        w._fenced_pushes[_P_RID] = push_worker_module._FencedPush(
+            _P_BLOCKS, _early_reg(), _LAST, True
+        )
+        for _ in range(3):
+            w._start_fenced_pushes()
+        assert [c[0] for c in w.start_push_calls] == [_P_RID]
+        assert "p-2" in w._fenced_pushes  # kept; the lease eviction ends it
+        assert w._logged_errors == {"p-2"}
+
+
+class TestPushStepNumberingKvBoth:
+    def test_numbers_only_while_p_requests_or_pushes_exist(self):
+        sched = make_nixl_push_scheduler()
+        _stub_sw_clipping(sched)
+        # A kv_both engine that only decodes: no numbered steps, no fences.
+        assert _build_meta(sched, {"d-1": 6}).push_step_seq == 0
+        req = _make_request(request_id="p-1", is_d_side=False)
+        sched.update_state_after_alloc(req, _BlocksMock(([1],)), 0)
+        assert _build_meta(sched, {"p-1": 64}).push_step_seq > 0
+        sched.request_finished(req, ([3],))
+        # Still numbered while the push is pending: its fence is a later step.
+        assert _build_meta(sched, {}).push_step_seq > 0
+        sched.update_connector_output(
+            KVConnectorOutput(
+                finished_sending={"p-1"},
+                finished_recving=set(),
+                invalid_block_ids=set(),
+            )
+        )
+        assert _build_meta(sched, {"d-2": 6}).push_step_seq == 0

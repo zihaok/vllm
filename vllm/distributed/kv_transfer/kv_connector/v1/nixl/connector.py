@@ -419,6 +419,15 @@ class NixlPushConnector(NixlBaseConnector):
         else:
             raise ValueError(f"Unsupported KVConnectorRole: {role}")
 
+    def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
+        """The model runner binds a step's metadata before the step's forward:
+        the P worker records that step's push fence here."""
+        super().bind_connector_metadata(connector_metadata)
+        if self.connector_worker is not None and isinstance(
+            connector_metadata, NixlConnectorMetadata
+        ):
+            self.connector_worker.record_step_fence(connector_metadata)
+
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         """Drive push processing on the worker.
 

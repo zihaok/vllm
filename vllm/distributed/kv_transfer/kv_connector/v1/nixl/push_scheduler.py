@@ -8,10 +8,13 @@ In push mode, scheduler-side responsibilities are:
   (D's identity + locally allocated block IDs) into
   ``_push_pending_registrations``. The D worker drains it from
   ``meta.push_registrations`` next step and sends a NIXL notification to the
-  P worker (no scheduler-level networking).
-* P side (prefill): on ``request_finished``, stash the finished block IDs
-  into ``_finished_request_blocks`` for the lease, and into
-  ``_newly_finished_push_blocks`` so the P worker picks them up via
+  P worker (no scheduler-level networking). When P's response carried P's
+  block list and the number of P's last step for the request, the
+  registration carries them back, so P can push on the registration.
+* P side (prefill): number every step (``meta.push_step_seq``) and remember
+  the last step that scheduled each request. On ``request_finished``, stash
+  the finished block IDs into ``_finished_request_blocks`` for the lease, and
+  into ``_newly_finished_push_blocks`` so the P worker picks them up via
   ``meta.push_finished_blocks`` and matches against any D registrations
   it already received via NIXL notifications.
 * Both sides: ``has_pending_push_work`` keeps the engine main loop stepping
@@ -100,6 +103,15 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             )
         )
 
+        # P-side: step numbers for the push fence. Each built metadata gets
+        # the next number, and ``_push_last_step`` holds the number of the
+        # last step that scheduled each P request. P workers push a request
+        # only after the GPU work of that step is complete.
+        self._number_push_steps = vllm_config.kv_transfer_config.is_kv_producer
+        self._push_step_seq = 0
+        self._push_last_step: dict[ReqId, int] = {}
+        self._newly_finished_last_steps: dict[ReqId, int] = {}
+
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
     ) -> tuple[int, bool]:
@@ -146,6 +158,8 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         # matches what the worker expects on the next step.
         if params.get("do_remote_decode"):
             self._reqs_in_batch.add(request.request_id)
+            # Rescheduling after a preemption keeps the step count.
+            self._push_last_step.setdefault(request.request_id, 0)
 
         # P side with host-buffer offload: defer save to the worker.
         if self.use_host_buffer and params.get("do_remote_decode"):
@@ -187,6 +201,20 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             "remote_tp_size": params["tp_size"],
             "remote_pp_size": params.get("pp_size", 1),
         }
+        # P's response (``request_finished``) carries P's block list and the
+        # number of P's last step for the request. Passing them back lets P
+        # push on this registration instead of waiting for its next step's
+        # metadata. Without them, P pushes on that metadata as before.
+        if (
+            params.get("remote_last_step")
+            and params.get("remote_request_id")
+            and params.get("remote_block_ids")
+        ):
+            self._push_pending_registrations[request.request_id].update(
+                remote_request_id=params["remote_request_id"],
+                remote_block_ids=params["remote_block_ids"],
+                remote_last_step=params["remote_last_step"],
+            )
         self._push_registration_deadlines[request.request_id] = (
             time.perf_counter() + self._push_registration_timeout
         )
@@ -223,6 +251,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         if not params:
             return False, None
 
+        last_step = self._push_last_step.pop(request.request_id, 0)
         is_p_node = bool(params.get("do_remote_decode"))
 
         self._stop_heartbeat(request.request_id)
@@ -277,7 +306,14 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             # registrations (via NIXL notifications).
             self._finished_request_blocks[request.request_id] = block_ids
             self._newly_finished_push_blocks[request.request_id] = block_ids
+            if last_step:
+                self._newly_finished_last_steps[request.request_id] = last_step
 
+        extra_params: dict[str, Any] = {}
+        if delay_free_blocks and last_step:
+            # The request is not scheduled again: its pages are final once
+            # this step's GPU work is complete (see the P worker's fence).
+            extra_params["remote_last_step"] = last_step
         return delay_free_blocks, dict(
             do_remote_prefill=True,
             do_remote_decode=False,
@@ -291,6 +327,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             pp_size=self.vllm_config.parallel_config.pipeline_parallel_size,
             remote_num_tokens=remote_num_tokens,
             transfer_mode=self._TRANSFER_MODE,
+            **extra_params,
         )
 
     def build_connector_meta(
@@ -299,6 +336,19 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
     ) -> KVConnectorMetadata:
         meta = super().build_connector_meta(scheduler_output)
         assert isinstance(meta, NixlConnectorMetadata)
+
+        # P side: number this step and record it as the last step of every
+        # P request it schedules; only while P requests are live or their
+        # pushes are pending (a kv_both engine that only decodes numbers none).
+        if self._number_push_steps and (
+            self._push_last_step or self._finished_request_blocks
+        ):
+            self._push_step_seq += 1
+            meta.push_step_seq = self._push_step_seq
+            if self._push_last_step:
+                for req_id in scheduler_output.num_scheduled_tokens:
+                    if req_id in self._push_last_step:
+                        self._push_last_step[req_id] = self._push_step_seq
 
         # Watchdog: any D-side registration whose deadline has passed without
         # a corresponding push completion is treated as failed and cleaned up.
@@ -336,6 +386,8 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         if self._newly_finished_push_blocks:
             meta.push_finished_blocks = dict(self._newly_finished_push_blocks)
             self._newly_finished_push_blocks.clear()
+            meta.push_finished_last_steps = dict(self._newly_finished_last_steps)
+            self._newly_finished_last_steps.clear()
 
         return meta
 

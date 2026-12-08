@@ -653,6 +653,10 @@ def make_nixl_push_scheduler(
     sched._push_registration_deadlines = {}
     sched._finished_request_blocks = {}
     sched._newly_finished_push_blocks = {}
+    sched._number_push_steps = True
+    sched._push_step_seq = 0
+    sched._push_last_step = {}
+    sched._newly_finished_last_steps = {}
     sched._push_registration_timeout = (
         push_registration_timeout
         if push_registration_timeout is not None

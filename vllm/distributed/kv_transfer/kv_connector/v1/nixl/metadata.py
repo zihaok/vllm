@@ -291,6 +291,12 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         # Push mode (P side): newly finished request blocks to be matched
         # against pending D registrations on the P worker.
         self.push_finished_blocks: dict[ReqId, BlockIds] = {}
+        # Push mode (P side): this step's number on the P scheduler (0 = not
+        # numbered). P workers record a fence for each numbered step.
+        self.push_step_seq: int = 0
+        # Push mode (P side): for each ``push_finished_blocks`` entry, the
+        # number of the last step that scheduled the request.
+        self.push_finished_last_steps: dict[ReqId, int] = {}
 
     def _add_new_req(
         self,

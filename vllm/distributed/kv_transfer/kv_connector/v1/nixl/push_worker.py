@@ -16,10 +16,26 @@ The handshake-completion callback feeds ``_deferred_push_inbox`` with
 matched pushes whose P→D handshake has finished so the writer can
 (re-)issue the WRITE without ever blocking on the network.
 
-Wake model: the writer self-polls every
-``_PUSH_WRITER_POLL_INTERVAL_MS`` only while it has unmatched
-``_push_finished_blocks`` (i.e. P-side blocks waiting for a D PUSH_REG
-notif that has no other wake source). All other progress is
+When to push (P side): a request's pages are final once the GPU work of
+the last step that scheduled it is complete. The P scheduler numbers its
+steps; the main thread records a CUDA event on the current stream when it
+binds a step's metadata (``record_step_fence``, before that step's
+forward), and every push waits for the event of the first step after the
+request's last step. A PUSH_REG built from P's response carries P's block
+list and that step number, so the writer pushes on the registration; the
+same blocks then arrive in the metadata (``push_finished_blocks``) one or
+two steps later and are dropped. Registrations without them, and
+requests whose metadata entry arrives first, take the metadata path.
+
+Wake model: the writer self-polls every ``push_writer_poll_interval_ms``
+(connector extra config, default ``_PUSH_WRITER_POLL_INTERVAL_MS``) while
+it has timed work: unmatched ``_push_finished_blocks`` (P-side blocks
+waiting for a D PUSH_REG notif that has no other wake source), pushes
+waiting for their fence, WRITEs not yet seen complete (each probe lets
+NIXL send the completion notif to D as soon as the WRITE is done, instead
+of at the main thread's next poll), and, once a PUSH_REG with P's block
+list has been seen, live requests not pushed yet (their PUSH_REG can
+arrive at any time). All other progress is
 event-driven: the engine main thread sets ``_push_writer_wake`` from
 ``start_load_kv`` (when handing it new work) and from ``get_finished``
 (so each engine step gives the writer a chance to drain NIXL notifs);
@@ -28,18 +44,19 @@ PUSH_REG send or a deferred push WRITE has been queued. When a request's
 lease expires (the base worker reports it via ``done_sending``) or the WRITE completes,
 ``get_finished`` enqueues an eviction onto ``_evict_finished_inbox`` so
 the writer drops any leftover ``_push_finished_blocks`` /
-``_pending_d_registrations`` and stops self-polling.
+``_pending_d_registrations`` / fenced pushes and stops self-polling.
 """
 
 import queue
 import threading
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Sequence
 from concurrent.futures import Future
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import msgspec
+import torch
 
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -63,10 +80,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import get_base_request_id
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
-    import torch
-
     from vllm.config import VllmConfig
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
@@ -77,6 +93,44 @@ logger = init_logger(__name__)
 # main thread (start_load_kv / get_finished). Smaller -> lower latency
 # while active, slightly more CPU.
 _PUSH_WRITER_POLL_INTERVAL_MS = 1.0
+
+# Step fences kept per P worker. A push needs the fence of the first step
+# after the request's last step; once that one is dropped, any later fence
+# also orders the push (it only waits longer).
+_MAX_STEP_FENCES = 64
+
+# Census of the push paths, logged at INFO at the first push and then at most
+# once per interval while it changes.
+_PUSH_COUNT_KEYS = (
+    "registration",
+    "metadata",
+    "metadata_duplicate",
+    "dropped_before_fence",
+    "list_mismatch",
+)
+_PUSH_COUNTS_LOG_INTERVAL_S = 30.0
+
+
+def _is_block_ids(ids: Any) -> bool:
+    """A non-empty block list as P returns it: per-group lists of ints (or one
+    flat list)."""
+    if not isinstance(ids, (list, tuple)) or not ids:
+        return False
+    groups = ids if isinstance(ids[0], (list, tuple)) else [ids]
+    return all(
+        isinstance(g, (list, tuple)) and all(type(b) is int for b in g) for g in groups
+    )
+
+
+class _FencedPush(NamedTuple):
+    """A push whose blocks and D registration are known, waiting for the
+    fence of the first step after ``last_step`` (None: no fence)."""
+
+    blocks: BlockIds
+    registration: dict[str, Any]
+    last_step: int | None
+    # Pushed on the registration, before the metadata entry.
+    early: bool
 
 
 class NixlPushConnectorWorker(NixlBaseConnectorWorker):
@@ -136,6 +190,55 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         self._push_writer_stop = threading.Event()
         self._push_writer_thread: threading.Thread | None = None
 
+        # P-side push fences: (step number, CUDA event recorded when the step's
+        # metadata was bound). Appended by the main thread, read by the writer.
+        self._push_fences = current_platform.is_cuda_alike()
+        self._step_fences: deque[tuple[int, torch.cuda.Event]] = deque()
+        self._step_fences_lock = threading.Lock()
+        # Push on the PUSH_REG (P's block list from D) when fences order it;
+        # the host-buffer path keeps pushing on the metadata entry.
+        self._push_on_registration = self._push_fences and not self.use_host_buffer
+        # Writer-thread owned: pushes waiting for their fence, by P request id.
+        self._fenced_pushes: dict[ReqId, _FencedPush] = {}
+        # Writer-thread owned: requests pushed on their registration, kept
+        # until their metadata entry arrives (dropped as a duplicate) or the
+        # lease has long passed.
+        self._registration_pushes: dict[ReqId, tuple[BlockIds, float]] = {}
+        self._registration_push_ttl = 2.0 * float(
+            self.kv_transfer_config.get_from_extra_config("kv_lease_duration", 30)
+        )
+        self._last_registration_push_prune = 0.0
+        # Writer-thread owned: the last step of each ``_push_finished_blocks``
+        # entry.
+        self._push_finished_last_steps: dict[ReqId, int | None] = {}
+        # Writer-thread owned: (request, WRITE handle) pairs seen finished by
+        # the writer's probe (a released handle id can be reused), and whether
+        # any outstanding WRITE was not.
+        self._probed_handles: set[tuple[ReqId, TransferHandle]] = set()
+        self._unprobed_writes = False
+        # Writer-thread owned: P requests whose push has started (one push per
+        # request on this worker; later registrations for it are parked),
+        # kept until the request is done or expired.
+        self._pushed: set[ReqId] = set()
+        # Writer-thread owned: a PUSH_REG with P's block list has been seen
+        # (the decoder side can use the registration path).
+        self._seen_registration_fields = False
+        # Writer-thread owned: requests whose notif / push already logged an
+        # error (logged once per request).
+        self._logged_errors: set[str] = set()
+        self._push_writer_poll_s = (
+            float(
+                self.kv_transfer_config.get_from_extra_config(
+                    "push_writer_poll_interval_ms", _PUSH_WRITER_POLL_INTERVAL_MS
+                )
+            )
+            / 1000.0
+        )
+        # Writer-thread owned: census of the push paths (cumulative).
+        self._push_counts = dict.fromkeys(_PUSH_COUNT_KEYS, 0)
+        self._push_counts_logged: dict[str, int] | None = None
+        self._push_counts_log_at = 0.0
+
     # --- Lifecycle ----------------------------------------------------- #
 
     def register_kv_caches(self, kv_caches: dict[str, "torch.Tensor"]):
@@ -190,6 +293,26 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
     # --- Engine-main-thread entry point -------------------------------- #
 
+    def record_step_fence(self, metadata: NixlConnectorMetadata) -> None:
+        """Record the push fence of a numbered step (main thread).
+
+        The model runner binds a step's metadata before the step's forward,
+        so every earlier step's GPU work (forward, sampling and drafter) is
+        enqueued on the current stream by now: the event completes after all
+        of it.
+        """
+        seq = metadata.push_step_seq
+        if not seq or not self._push_fences:
+            return
+        if torch.cuda.is_current_stream_capturing():
+            return
+        event = torch.cuda.Event()
+        event.record()
+        with self._step_fences_lock:
+            self._step_fences.append((seq, event))
+            if len(self._step_fences) > _MAX_STEP_FENCES:
+                self._step_fences.popleft()
+
     def start_load_kv(self, metadata: NixlConnectorMetadata):
         """Pre-process metadata; defer NIXL ops to the writer thread."""
         if self.pcp_rank > 0 and not self.pcp_dcp_sharded:
@@ -226,8 +349,12 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
         # --- P-side: newly finished blocks awaiting a D registration match ---
         if metadata.push_finished_blocks:
+            # Without the request's last step, fence on this step: it is
+            # scheduled after the request finished.
+            this_step = metadata.push_step_seq - 1 if metadata.push_step_seq else None
             for req_id, block_ids in metadata.push_finished_blocks.items():
-                self._finished_blocks_inbox.put((req_id, block_ids))
+                last_step = metadata.push_finished_last_steps.get(req_id, this_step)
+                self._finished_blocks_inbox.put((req_id, block_ids, last_step))
             self._push_writer_wake.set()
 
         # Batch + lease tracking (same as pull).
@@ -253,7 +380,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
     # --- Writer thread ------------------------------------------------- #
 
     def _push_writer_loop(self) -> None:
-        sleep_s = _PUSH_WRITER_POLL_INTERVAL_MS / 1000.0
+        self._set_writer_device()
+        sleep_s = self._push_writer_poll_s
 
         while not self._push_writer_stop.is_set():
             try:
@@ -276,14 +404,12 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 # 3. P-side finished blocks; match against pending regs.
                 while True:
                     try:
-                        rid, blocks = self._finished_blocks_inbox.get_nowait()
+                        rid, blocks, last_step = (
+                            self._finished_blocks_inbox.get_nowait()
+                        )
                     except queue.Empty:
                         break
-                    matched = self._pop_matching_registration(rid)
-                    if matched is not None:
-                        self._do_start_push_kv(rid, blocks, matched)
-                    else:
-                        self._push_finished_blocks[rid] = blocks
+                    self._on_finished_blocks(rid, blocks, last_step)
 
                 # 3b. Evict finished blocks for requests that have either
                 # completed (WRITE acknowledged) or whose lease expired
@@ -294,27 +420,87 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                         rid = self._evict_finished_inbox.get_nowait()
                     except queue.Empty:
                         break
-                    self._push_finished_blocks.pop(rid, None)
-                    self._pending_d_registrations.pop(rid, None)
+                    self._evict_push_state(rid)
 
-                # 4. NIXL notifs: route PUSH_REG; forward the rest.
+                # 4. NIXL notifs: route PUSH_REG; forward the rest. One bad
+                # PUSH_REG must not drop the rest of the batch.
                 for notifs in self.nixl_wrapper.get_new_notifs().values():
                     for notif in notifs:
                         if notif.startswith(PUSH_REG_NOTIF_PREFIX):
-                            self._handle_push_reg_notif(notif)
+                            try:
+                                self._handle_push_reg_notif(notif)
+                            except Exception:
+                                self._log_error_once(
+                                    notif[:160], "PUSH_REG notif failed; skipped"
+                                )
                         else:
                             self._pending_completion_notifs.put(notif)
+
+                # 5. Pushes whose fence has completed.
+                self._start_fenced_pushes()
+
+                # 6. Completion probe of the outstanding WRITEs.
+                self._probe_sending_transfers()
+
+                # 7. Census of the push paths (low rate).
+                self._log_push_counts()
             except Exception:
                 logger.exception("nixl-push-writer error; continuing")
 
-            # Self-poll only while there is no other wake source: P-side
-            # finished blocks waiting for a D PUSH_REG match. All other
-            # progress is event-driven (see module docstring).
-            if self._push_finished_blocks:
+            # Self-poll only while there is timed work with no other wake
+            # source (see module docstring); otherwise wait for the main
+            # thread.
+            if self._has_timed_work():
                 self._push_writer_stop.wait(timeout=sleep_s)
             else:
                 self._push_writer_wake.wait()
                 self._push_writer_wake.clear()
+
+    def _set_writer_device(self) -> None:
+        """Bind the writer to this worker's device, as the handshake thread
+        is: it queries CUDA events (push fences) and posts NIXL CUDA IPC
+        transfers, and with every GPU visible a new thread starts on
+        device 0."""
+        if not self.use_host_buffer:
+            current_platform.set_device(self.device_id)
+
+    def _has_timed_work(self) -> bool:
+        return bool(
+            self._push_finished_blocks
+            or self._fenced_pushes
+            or self._unprobed_writes
+            or (
+                self._seen_registration_fields
+                # set.issubset is one C call: atomic against the main thread.
+                and not self._reqs_to_process.issubset(self._pushed)
+            )
+        )
+
+    def _log_error_once(self, key: Any, msg: str) -> None:
+        key = str(key)
+        if key in self._logged_errors:
+            return
+        if len(self._logged_errors) >= 1024:
+            self._logged_errors.clear()
+        self._logged_errors.add(key)
+        logger.exception("nixl-push-writer: %s (%s)", msg, key)
+
+    def _evict_push_state(self, rid: str) -> None:
+        """Drop the writer's state of a request that is done or expired."""
+        self._pushed.discard(rid)
+        self._push_finished_blocks.pop(rid, None)
+        self._push_finished_last_steps.pop(rid, None)
+        self._pending_d_registrations.pop(rid, None)
+        # Parked duplicate registrations name P's request id.
+        for d_rid in [
+            d
+            for d, reg in self._pending_d_registrations.items()
+            if reg.get("remote_request_id") == rid
+        ]:
+            del self._pending_d_registrations[d_rid]
+        # A push still waiting for its fence must not start.
+        if self._fenced_pushes.pop(rid, None) is not None:
+            self._push_counts["dropped_before_fence"] += 1
 
     def _handle_push_reg_notif(self, notif: bytes) -> None:
         try:
@@ -327,12 +513,227 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             logger.warning("PUSH_REG notif missing request_id; dropping")
             return
 
-        match = self._pop_matching_finished_blocks(rid)
+        # A registration that names P's request finds its metadata entry by that
+        # id; an older one by D's request id (exact, then the base id).
+        p_rid = reg_data.get("remote_request_id")
+        if isinstance(p_rid, str) and p_rid in self._push_finished_blocks:
+            match = (p_rid, self._push_finished_blocks.pop(p_rid))
+        else:
+            match = self._pop_matching_finished_blocks(rid)
         if match is not None:
             fin_id, blocks = match
-            self._do_start_push_kv(fin_id, blocks, reg_data)
+            last_step = self._push_finished_last_steps.pop(fin_id, None)
+            self._push_when_fenced(fin_id, blocks, reg_data, last_step, early=False)
+            return
+        p_rid = self._registration_push_request(reg_data)
+        if p_rid is not None:
+            self._push_when_fenced(
+                p_rid,
+                self._as_grouped_block_ids(reg_data["remote_block_ids"]),
+                reg_data,
+                reg_data["remote_last_step"],
+                early=True,
+            )
+            return
+        self._pending_d_registrations[rid] = reg_data
+
+    def _registration_push_request(self, reg_data: dict[str, Any]) -> str | None:
+        """P's request id if the writer can push on this registration: it
+        carries P's block list and last step, and the request is live here
+        and not pushed or queued yet."""
+        if not self._push_on_registration:
+            return None
+        p_rid = reg_data.get("remote_request_id")
+        last_step = reg_data.get("remote_last_step")
+        if (
+            not isinstance(p_rid, str)
+            or type(last_step) is not int
+            or last_step <= 0
+            or not _is_block_ids(reg_data.get("remote_block_ids"))
+        ):
+            return None
+        self._seen_registration_fields = True
+        if (
+            p_rid not in self._reqs_to_process
+            or p_rid in self._pushed
+            or p_rid in self._fenced_pushes
+            or p_rid in self._registration_pushes
+        ):
+            return None
+        return p_rid
+
+    def _on_finished_blocks(
+        self, rid: str, blocks: BlockIds, last_step: int | None
+    ) -> None:
+        """A finished request's blocks from the step metadata (writer)."""
+        self._prune_registration_pushes()
+        pushed = self._registration_pushes.pop(rid, None)
+        if pushed is not None:
+            # Already pushed on the registration; the lists come from the same
+            # ``request_finished`` and must be equal.
+            self._push_counts["metadata_duplicate"] += 1
+            self._check_same_blocks(rid, pushed[0], blocks)
+            return
+        pending = self._fenced_pushes.get(rid)
+        if pending is not None and pending.early:
+            # Still waiting for its fence: push the metadata's list.
+            self._check_same_blocks(rid, pending.blocks, blocks)
+            self._fenced_pushes[rid] = _FencedPush(
+                blocks, pending.registration, last_step, early=False
+            )
+            return
+        matched = self._pop_matching_registration(rid)
+        if matched is not None:
+            self._push_when_fenced(rid, blocks, matched, last_step, early=False)
         else:
-            self._pending_d_registrations[rid] = reg_data
+            self._push_finished_blocks[rid] = blocks
+            self._push_finished_last_steps[rid] = last_step
+
+    def _check_same_blocks(self, rid: str, pushed: BlockIds, blocks: BlockIds) -> None:
+        def canonical(ids: BlockIds) -> list[list[int]]:
+            return [list(g) for g in self._as_grouped_block_ids(ids)]
+
+        if canonical(pushed) != canonical(blocks):
+            self._push_counts["list_mismatch"] += 1
+            logger.error(
+                "Push of request %s: the registration's block list differs from "
+                "the step metadata's",
+                rid,
+            )
+
+    def _prune_registration_pushes(self) -> None:
+        now = time.perf_counter()
+        if (
+            not self._registration_pushes
+            or now - self._last_registration_push_prune < 1.0
+        ):
+            return
+        self._last_registration_push_prune = now
+        cutoff = now - self._registration_push_ttl
+        for rid in [r for r, (_, t) in self._registration_pushes.items() if t < cutoff]:
+            del self._registration_pushes[rid]
+
+    # --- Push fence (writer thread) ----------------------------------- #
+
+    def _fence_done(self, last_step: int | None, early: bool) -> bool:
+        """Whether the GPU work of every step up to ``last_step`` is complete
+        on this worker: the fence of the first recorded step after it has
+        completed.
+
+        A metadata push without a last step, or on a worker that records no
+        fences (no CUDA events, or a runner that never binds numbered
+        metadata), keeps the old order: it starts at once. A push on the
+        registration always waits for a fence.
+        """
+        if last_step is None or not self._push_fences:
+            return not early
+        with self._step_fences_lock:
+            if not self._step_fences:
+                return not early
+            event = next((ev for seq, ev in self._step_fences if seq > last_step), None)
+        return event is not None and event.query()
+
+    def _push_when_fenced(
+        self,
+        p_rid: str,
+        blocks: BlockIds,
+        registration: dict[str, Any],
+        last_step: int | None,
+        early: bool,
+    ) -> None:
+        if self._fence_done(last_step, early):
+            self._start_push(p_rid, blocks, registration, early)
+        else:
+            self._fenced_pushes[p_rid] = _FencedPush(
+                blocks, registration, last_step, early
+            )
+
+    def _start_fenced_pushes(self) -> None:
+        for p_rid, push in list(self._fenced_pushes.items()):
+            try:
+                if self._fence_done(push.last_step, push.early):
+                    del self._fenced_pushes[p_rid]
+                    self._start_push(p_rid, push.blocks, push.registration, push.early)
+            except Exception:
+                # Stays queued (retried; the lease eviction ends it).
+                self._log_error_once(p_rid, "fenced push failed")
+
+    def _start_push(
+        self,
+        p_rid: str,
+        blocks: BlockIds,
+        registration: dict[str, Any],
+        early: bool,
+    ) -> None:
+        if early:
+            # Its metadata entry is dropped when it arrives, pushed or not.
+            self._registration_pushes[p_rid] = (blocks, time.perf_counter())
+            if p_rid not in self._reqs_to_process:
+                self._push_counts["dropped_before_fence"] += 1
+                logger.warning(
+                    "Not pushing request %s: released before its fence completed",
+                    p_rid,
+                )
+                return
+        self._push_counts["registration" if early else "metadata"] += 1
+        self._pushed.add(p_rid)
+        self._do_start_push_kv(p_rid, blocks, registration)
+
+    def _log_push_counts(self) -> None:
+        """Log the push-path census when it changed: at once the first time,
+        then at most once per ``_PUSH_COUNTS_LOG_INTERVAL_S``."""
+        counts = self._push_counts
+        if not any(counts.values()) or counts == self._push_counts_logged:
+            return
+        now = time.perf_counter()
+        if (
+            self._push_counts_logged is not None
+            and now - self._push_counts_log_at < _PUSH_COUNTS_LOG_INTERVAL_S
+        ):
+            return
+        self._push_counts_logged = dict(counts)
+        self._push_counts_log_at = now
+        logger.info(
+            "NixlPushConnector pushes: on registration %d, on step metadata %d, "
+            "step-metadata duplicates dropped %d, dropped before the fence %d, "
+            "block-list mismatches %d",
+            *(counts[k] for k in _PUSH_COUNT_KEYS),
+        )
+
+    def _probe_sending_transfers(self) -> None:
+        """Check every outstanding WRITE the writer has not seen finish.
+
+        NIXL sends a WRITE's completion notif to D from the status check that
+        first sees the WRITE done, so probing here (every poll) lets D see it
+        without waiting for this worker's next engine step. NIXL keeps a
+        finished handle's status, so the main thread's own check in
+        ``get_transfer_results`` (release, accounting, failures) sees the
+        same result. The lock keeps the two threads off the same handle.
+        """
+        if not self._sending_transfers:
+            self._probed_handles.clear()
+            self._unprobed_writes = False
+            return
+        unprobed = False
+        with self._sending_transfers_lock:
+            live: set[tuple[ReqId, TransferHandle]] = set()
+            for req_id, handles in self._sending_transfers.items():
+                for handle in handles:
+                    key = (req_id, handle)
+                    live.add(key)
+                    if key in self._probed_handles:
+                        continue
+                    try:
+                        state = self.nixl_wrapper.check_xfer_state(handle)
+                    except Exception:
+                        # Reported by the main thread's own check.
+                        state = "ERR"
+                    if state == "PROC":
+                        unprobed = True
+                    else:
+                        self._probed_handles.add(key)
+            self._probed_handles &= live
+        self._unprobed_writes = unprobed
 
     # --- D-side registration send (writer thread) ---------------------- #
 
@@ -420,12 +821,18 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
     def _pop_matching_registration(self, request_id: str) -> dict[str, Any] | None:
         """Pop the D-side registration matching *request_id*.
 
-        Exact key first, then a match after stripping the random suffix from
-        both sides. No match leaves the request unmatched (push not started).
+        Exact key first, then a registration that names this P request
+        (``remote_request_id``), then a match after stripping the random
+        suffix from both sides. No match leaves the request unmatched (push
+        not started).
         """
         data = self._pending_d_registrations.pop(request_id, None)
         if data is not None:
             return data
+        # A parked registration that names this P request.
+        for reg_id, reg in self._pending_d_registrations.items():
+            if reg.get("remote_request_id") == request_id:
+                return self._pending_d_registrations.pop(reg_id)
         base_id = get_base_request_id(request_id)
         for reg_id in list(self._pending_d_registrations):
             if get_base_request_id(reg_id) == base_id:
