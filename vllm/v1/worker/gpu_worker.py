@@ -109,6 +109,7 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 from vllm.v1.utils import compute_iteration_details, report_usage_stats
+from vllm.v1.worker.cuda_graph_dispatch import reset_cuda_graph_dispatch
 from vllm.v1.worker.extensible_kv_cache import (
     extend_kv_cache,
     kv_cache_lent_for_weight_update,
@@ -1271,6 +1272,11 @@ class Worker(WorkerBase):
                     requested_memory=int(self.requested_memory),
                 )
             )
+
+        if not self.model_config.enforce_eager:
+            # The graphs exist: on drivers before r630 a second CUDA context on
+            # this GPU resets their slower replay mode (cuda_graph_dispatch.py).
+            reset_cuda_graph_dispatch(self.device.index)
 
         return CompilationTimes(
             language_model=self.compilation_config.compilation_time,
